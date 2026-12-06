@@ -1,0 +1,2602 @@
+diff --git a/.github/workflows/arm.yml b/.github/workflows/arm.yml
+index fd80974..c975419 100644
+--- a/.github/workflows/arm.yml
++++ b/.github/workflows/arm.yml
+@@ -37,3 +37,59 @@ jobs:
+     - name: Run tests
+       run: |
+         ./scripts/ci-run.sh
++
++  # AArch64 natif (runner GitHub ARM64) : vérifie les noyaux NEON 64 bits sur du
++  # vrai matériel, sans émulation. Couvre GCC et Clang.
++  aarch64:
++    strategy:
++      matrix:
++        compiler:
++          - { CC: "gcc",   CXX: "g++" }
++          - { CC: "clang", CXX: "clang++" }
++    runs-on: ubuntu-24.04-arm
++    env:
++      CC: ${{ matrix.compiler.CC }}
++      CXX: ${{ matrix.compiler.CXX }}
++    steps:
++    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
++      with:
++        persist-credentials: false
++
++    - name: Checkout sample streams
++      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
++      with:
++        repository: strukturag/libde265-data
++        path: libde265-data
++        persist-credentials: false
++
++    - name: Install dependencies
++      run: |
++        sudo apt-get update
++        sudo apt-get install -y --no-install-recommends cmake ninja-build clang dpkg-dev
++
++    - name: Build (with internal test tools)
++      run: |
++        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
++              -DENABLE_SDL=OFF -DENABLE_INTERNAL_DEVELOPMENT_TOOLS=ON
++        cmake --build build
++
++    - name: Unit tests (NEON64 vs scalar, bit-exact, guard pages)
++      run: |
++        ./build/dev-tools/tests
++
++    - name: Decode sample streams (SEI hash check, NEON and scalar)
++      run: |
++        set -e
++        for f in libde265-data/*/*.bin testdata/girlshy.h265; do
++          for t in 0 4; do
++            ./build/dec265/dec265 -q -c -t "$t" "$f" -o neon.yuv
++            ./build/dec265/dec265 -q -c -t "$t" -0 "$f" -o scalar.yuv
++            cmp neon.yuv scalar.yuv
++          done
++        done
++
++    - name: Build Debian packages
++      if: matrix.compiler.CC == 'gcc'
++      run: |
++        ./scripts/build-deb.sh --output dist
++        ls -l dist
+diff --git a/.gitignore b/.gitignore
+index 8d22a16..c7f2156 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -29,3 +29,6 @@ tools/gen-enc-table
+ tools/rd-curves
+ tools/tests
+ tools/yuv-distortion
++
++# paquets produits par scripts/build-deb.sh
++/dist
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0504274..23cb0ab 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -5,6 +5,17 @@ project (libde265
+     VERSION 1.1.3
+ )
+ 
++# Type de compilation par défaut : Release.
++# Sans cela, un simple « cmake .. » (commande donnée dans le README) produit un
++# décodeur sans aucun drapeau d'optimisation (-O0), plusieurs fois plus lent.
++# Les générateurs multi-configurations (Visual Studio, Xcode, Ninja Multi-Config)
++# ne sont pas concernés. -DCMAKE_BUILD_TYPE=Debug reste bien sûr possible.
++if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
++  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
++  set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
++  message(STATUS "CMAKE_BUILD_TYPE non précisé : Release par défaut")
++endif()
++
+ # Auto-compute BCD-encoded numeric version from project version.
+ # Each component is BCD-encoded: decimal 16 → 0x16.
+ # Result: 1.0.16 → 0x01001600
+@@ -131,10 +142,49 @@ if(ENABLE_SIMD)
+     enable_language(ASM)
+     check_c_compiler_flag(-mfpu=neon HAVE_NEON)
+   endif()
++
++  if(HAVE_ARM64)
++    message(STATUS "AArch64 détecté : noyaux NEON 64 bits activés (libde265/arm64)")
++  endif()
+ else()
+   message(STATUS "SIMD acceleration disabled (ENABLE_SIMD=OFF) — using scalar fallback only")
+ endif()
+ 
++# --- Réglage optionnel pour un cœur AArch64 précis ---------------------------
++#
++# DE265_ARM64_TUNE : passe -mtune=<valeur>. N'ajuste que l'ordonnancement des
++#   instructions : le binaire reste exécutable sur tout ARMv8-A. C'est le choix
++#   sûr pour un paquet .deb (ex. "cortex-a720" pour le CIX CD8180 de l'Orange
++#   Pi 6 Plus ; GCC >= 14 ou Clang >= 18).
++#
++# DE265_ARM64_CPU : passe -mcpu=<valeur> (ex. "native"). Autorise des
++#   extensions du jeu d'instructions propres au processeur de compilation : le
++#   binaire peut alors planter (SIGILL) sur un autre processeur ARM. À réserver
++#   à une compilation locale, jamais à un paquet distribué.
++#
++# Un drapeau refusé par le compilateur est ignoré avec un avertissement, au lieu
++# de casser la configuration.
++set(DE265_ARM64_TUNE "" CACHE STRING "AArch64: value for -mtune (scheduling only, portable), e.g. cortex-a720")
++set(DE265_ARM64_CPU  "" CACHE STRING "AArch64: value for -mcpu (may use CPU-specific instructions, NOT portable), e.g. native")
++
++if(HAVE_ARM64)
++  foreach(_de265_opt TUNE CPU)
++    set(_de265_val "${DE265_ARM64_${_de265_opt}}")
++    if(_de265_val)
++      string(TOLOWER "${_de265_opt}" _de265_kind)
++      set(_de265_flag "-m${_de265_kind}=${_de265_val}")
++      string(MAKE_C_IDENTIFIER "DE265_FLAG_OK_${_de265_flag}" _de265_var)
++      check_c_compiler_flag("${_de265_flag}" ${_de265_var})
++      if(${_de265_var})
++        add_compile_options("${_de265_flag}")
++        message(STATUS "AArch64 : ${_de265_flag} appliqué")
++      else()
++        message(WARNING "AArch64 : ${_de265_flag} non supporté par ce compilateur, ignoré")
++      endif()
++    endif()
++  endforeach()
++endif()
++
+ configure_file (libde265/de265-version.h.in libde265/de265-version.h)
+ configure_file (cmake/config.h.in config.h)
+ add_definitions(-DHAVE_CONFIG_H)
+diff --git a/README.md b/README.md
+index b09ded4..95fc238 100644
+--- a/README.md
++++ b/README.md
+@@ -18,7 +18,7 @@ L'objectif principal de `libde265` est de fournir un **décodeur logiciel H.265/
+ ### Fonctionnalités principales :
+ * **Décodage complet H.265 / HEVC :** Prise en charge de la quasi-totalité des flux conformes aux profils standards (Main, Main 10, etc.).
+ * **Multithreading avancé :** Support du traitement parallèle par fronts d'onde (**WPP** - *Wavefront Parallel Processing*) et par tuiles (*Tile-based multithreading*).
+-* **Optimisations matérielles (SIMD) :** Accélération par instructions vectorielles **SSE, AVX2 et AVX-512** sur architectures x86, ainsi que des optimisations **NEON** sur architectures ARM.
++* **Optimisations matérielles (SIMD) :** Accélération par instructions vectorielles **SSE, AVX2 et AVX-512** sur architectures x86, **NEON 64 bits (AArch64/ARM64)** pour la compensation de mouvement (interpolation luma/chroma, prédiction pondérée, 8 à 12 bits — `libde265/arm64/`), et NEON 32 bits (armhf) pour l'interpolation luma.
+ * **Écosystème multimédia :** Sert de moteur de décodage sous-jacent à des projets majeurs tels que `libheif` (gestion des images `.heic` / `.heif`), GStreamer, VLC, ou encore FFmpeg.
+ * **Outils d'analyse inclus :**
+   * `dec265` : Un lecteur en ligne de commande léger pour tester et décoder des flux bruts H.265.
+@@ -65,7 +65,7 @@ CMake permet une compilation rapide hors-source (*out-of-source*) et une configu
+ # Création du répertoire de compilation
+ mkdir build && cd build
+ 
+-# Configuration du projet
++# Configuration du projet (Release est le type par défaut : binaire optimisé)
+ cmake ..
+ 
+ # Compilation (utilise tous les cœurs CPU disponibles)
+@@ -78,22 +78,30 @@ sudo make install
+ sudo ldconfig
+ ```
+ 
+-### 3. Méthode B : Compilation avec Autotools (Alternative Unix classique)
+-Si vous préférez utiliser les scripts GNU Autotools :
++### 3. Méthode B : Paquets Debian / Ubuntu (.deb) — recommandé sur Orange Pi 6 Plus
+ 
+-```bash
+-# Génération du script configure
+-./autogen.sh
++Le script `scripts/build-deb.sh` compile avec les drapeaux de durcissement de la
++distribution, **exécute les tests** (dont la comparaison bit à bit NEON / scalaire),
++puis produit trois paquets portant les noms officiels Debian (`libde265-0`,
++`libde265-dev`, `libde265-examples`). Ils remplacent proprement la version de la
++distribution sans casser les paquets qui en dépendent (libheif, GStreamer...).
+ 
+-# Configuration de l'environnement
+-./configure
++```bash
++sudo apt install build-essential cmake dpkg-dev pkg-config
++./scripts/build-deb.sh                 # sur la carte (arm64 natif)
++sudo apt install ./dist/libde265-0_*.deb ./dist/libde265-dev_*.deb ./dist/libde265-examples_*.deb
+ 
+-# Compilation et installation
+-make -j$(nproc)
+-sudo make install
+-sudo ldconfig
++# Compilation croisée depuis un PC x86_64 (tests exécutés via qemu-user) :
++sudo apt install g++-aarch64-linux-gnu qemu-user
++./scripts/build-deb.sh --arch arm64
+ ```
+ 
++Sur arm64, le script applique par défaut `-mtune=cortex-a720` (cœurs du CIX CD8180) :
++cela n'agit que sur l'ordonnancement, le paquet reste exécutable sur tout ARMv8-A.
++`./scripts/build-deb.sh --help` liste toutes les options.
++
++> Le support Autotools (`autogen.sh` / `configure`) n'existe plus dans ce dépôt : seul CMake est maintenu.
++
+ ---
+ 
+ ## ⚙️ Configuration avancée
+@@ -103,9 +111,13 @@ Lors de l'étape `cmake ..`, vous pouvez passer plusieurs options pour adapter l
+ | Option CMake | Valeurs possibles | Description |
+ | :--- | :--- | :--- |
+ | `-DENABLE_DECODER` | `ON` / `OFF` | Active ou désactive la compilation de l'outil CLI `dec265` (Défaut : `ON`). |
+-| `-DENABLE_SHERLOCK265` | `ON` / `OFF` | Active ou désactive la compilation de l'interface graphique `sherlock265` (Défaut : `ON`). |
++| `-DENABLE_SHERLOCK265` | `ON` / `OFF` | Active ou désactive la compilation de l'interface graphique `sherlock265` (Défaut : `OFF`). |
++| `-DENABLE_SDL` | `ON` / `OFF` | Affichage SDL2 dans `dec265` si SDL2 est trouvé (Défaut : `ON`). |
++| `-DENABLE_SIMD` | `ON` / `OFF` | Code SIMD (SSE/AVX sur x86, NEON sur ARM). `OFF` = code scalaire de référence uniquement (Défaut : `ON`). |
++| `-DDE265_ARM64_TUNE` | ex. `cortex-a720`, `cortex-a76` | AArch64 : `-mtune`, ordonnancement seulement, binaire portable (Défaut : vide). |
++| `-DDE265_ARM64_CPU` | ex. `native` | AArch64 : `-mcpu`, peut utiliser des instructions propres au processeur : **non portable**, à réserver à une compilation locale (Défaut : vide). |
+ | `-DCMAKE_INSTALL_PREFIX` | `/usr` ou `/usr/local` | Définit le répertoire de destination lors du `make install`. |
+-| `-DCMAKE_BUILD_TYPE` | `Release` / `Debug` | Optimise le binaire pour la production (`Release`) ou inclut les symboles de débogage (`Debug`). |
++| `-DCMAKE_BUILD_TYPE` | `Release` / `Debug` | Optimise le binaire pour la production (`Release`, défaut) ou inclut les symboles de débogage (`Debug`). |
+ | `-DFORCE_FULL_VISIBILITY` | `ON` / `OFF` | Exporte tous les symboles internes même en mode `Release` (utile pour le développement). |
+ | `-DDE265_LOG_LEVEL` | `error`, `info`, `debug`, `trace` | Définit le niveau de verbosité des journaux internes. |
+ 
+diff --git a/dev-tools/CMakeLists.txt b/dev-tools/CMakeLists.txt
+index 8e1c3b7..90b86c9 100644
+--- a/dev-tools/CMakeLists.txt
++++ b/dev-tools/CMakeLists.txt
+@@ -12,7 +12,7 @@ set(gen-enc-table_SOURCES gen-entropy-table.cc)
+ set(yuv-distortion_SOURCES yuv-distortion.cc)
+ set(rd-curves_SOURCES rd-curves.cc)
+ set(block-rate-estim_SOURCES block-rate-estim.cc)
+-set(tests_SOURCES tests.cc test-add-residual.cc test-intrapred.cc test-transform.cc test-dequant.cc test-deblk.cc test-cabac.cc)
++set(tests_SOURCES tests.cc test-add-residual.cc test-intrapred.cc test-transform.cc test-dequant.cc test-deblk.cc test-cabac.cc test-motion.cc)
+ set(bjoentegaard_SOURCES bjoentegaard.cc)
+ set(mt-decode-test_SOURCES mt-decode-test.cc)
+ 
+diff --git a/dev-tools/test-motion.cc b/dev-tools/test-motion.cc
+new file mode 100644
+index 0000000..cf695e0
+--- /dev/null
++++ b/dev-tools/test-motion.cc
+@@ -0,0 +1,385 @@
++/*
++ * H.265 video codec.
++ * Copyright (c) 2013-2014 struktur AG, Dirk Farin <farin@struktur.de>
++ *
++ * This file is part of libde265.
++ *
++ * libde265 is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * libde265 is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with libde265.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*
++ * Test différentiel de la compensation de mouvement NEON AArch64 contre
++ * l'implémentation scalaire de référence.
++ *
++ * Pourquoi pas les noyaux SSE ? Leur contrat est différent : ils lisent
++ * volontairement jusqu'à 16 octets au-delà du bloc (couverts par les
++ * MEMORY_PADDING = 16 octets ajoutés aux plans image quand SSE est compilé,
++ * cf. image.cc) et utilisent des écritures alignées sur 16 octets. Sur ARM,
++ * MEMORY_PADDING vaut 0 : les noyaux NEON s'interdisent donc toute
++ * sur-lecture, et c'est ce contrat strict que ce test vérifie.
++ *
++ * Ce que le test garantit :
++ *  1. Bit-exactitude : pour toutes les largeurs/hauteurs de blocs produites
++ *     par le décodeur, toutes les fractions de vecteur de mouvement et toutes
++ *     les profondeurs 8..12 bits, la sortie accélérée est identique octet par
++ *     octet à la référence (y compris sur des pixels hors plage, cas d'une
++ *     image corrompue).
++ *  2. Pas d'écriture hors bloc : le tampon de sortie a un pas plus grand que
++ *     la largeur, pré-rempli d'une sentinelle ; tout le tampon est comparé.
++ *  3. Pas de lecture hors zone : les données source sont placées contre une
++ *     page mémoire PROT_NONE (une fois collées à la fin, une fois au début).
++ *     Toute lecture au-delà de ce que lit la référence provoque un SIGSEGV
++ *     immédiat, même sans AddressSanitizer (utile sous qemu-user).
++ *
++ * Utilisation : tests motion   (ou 'tests' pour lancer toute la suite)
++ */
++
++#include "tests.h"
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#include "libde265/acceleration.h"
++#include "libde265/fallback.h"
++
++#if HAVE_ARM64
++#include "libde265/arm64/arm64.h"
++#endif
++
++#include <stdio.h>
++#include <stdint.h>
++#include <string.h>
++#include <vector>
++
++#if defined(__unix__) || defined(__APPLE__)
++#include <sys/mman.h>
++#include <unistd.h>
++#define DE265_TEST_GUARD_PAGES 1
++#endif
++
++
++namespace {
++
++// PRNG déterministe (xorshift32) : test reproductible.
++struct RNG {
++  uint32_t s;
++  explicit RNG(uint32_t seed) : s(seed ? seed : 1) {}
++  uint32_t next() { s ^= s<<13; s ^= s>>17; s ^= s<<5; return s; }
++  int range(int lo, int hi) { return lo + (int)(next() % (uint32_t)(hi-lo+1)); }
++};
++
++
++// Zone mémoire collée à une page inaccessible (avant ou après les données).
++class GuardedBuffer
++{
++public:
++  GuardedBuffer(size_t bytes, bool guardAfter)
++  {
++#if DE265_TEST_GUARD_PAGES
++    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
++    const size_t dataPages = (bytes + pg - 1) / pg;
++    mapLen = (dataPages + 2) * pg;
++    void* m = mmap(nullptr, mapLen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (m == MAP_FAILED) { map = nullptr; data = nullptr; return; }
++    map = static_cast<uint8_t*>(m);
++    mprotect(map, pg, PROT_NONE);                          // page de garde basse
++    mprotect(map + (dataPages + 1) * pg, pg, PROT_NONE);   // page de garde haute
++    data = guardAfter ? map + (dataPages + 1) * pg - bytes : map + pg;
++#else
++    (void)guardAfter;
++    storage.resize(bytes);
++    data = storage.data();
++#endif
++  }
++
++  ~GuardedBuffer()
++  {
++#if DE265_TEST_GUARD_PAGES
++    if (map) munmap(map, mapLen);
++#endif
++  }
++
++  GuardedBuffer(const GuardedBuffer&) = delete;
++  GuardedBuffer& operator=(const GuardedBuffer&) = delete;
++
++  uint8_t* data = nullptr;
++
++private:
++#if DE265_TEST_GUARD_PAGES
++  uint8_t* map = nullptr;
++  size_t mapLen = 0;
++#else
++  std::vector<uint8_t> storage;
++#endif
++};
++
++
++// Zone source exacte lue par la référence, autour d'un bloc w x h.
++struct Region { int left, right, top, bottom; };
++
++const int kQpelBefore[4] = { 0, 3, 3, 2 };   // extra_before de fallback-motion.cc
++const int kQpelAfter [4] = { 0, 3, 4, 4 };   // extra_after
++
++Region qpelRegion(int xF, int yF)
++{
++  return { kQpelBefore[xF], kQpelAfter[xF], kQpelBefore[yF], kQpelAfter[yF] };
++}
++
++// put_epel_hv_fallback lit toujours les lignes -1..h+1 ; horizontalement
++// x-1..x+2, ou seulement x pour xFrac == 0. La copie plein-pixel ne lit que
++// le bloc lui-même.
++Region epelRegion(int xF, int yF)
++{
++  if (xF == 0 && yF == 0) return { 0, 0, 0, 0 };
++  return { xF ? 1 : 0, xF ? 2 : 0, 1, 2 };
++}
++
++
++// Source de pixels placée dans un GuardedBuffer.
++template <class pixel_t>
++struct Source
++{
++  Source(int w, int h, Region r, bool guardAfter)
++    : stride(r.left + w + r.right),
++      rows(r.top + h + r.bottom),
++      buf((size_t)stride * rows * sizeof(pixel_t), guardAfter)
++  {
++    base = reinterpret_cast<pixel_t*>(buf.data);
++    block = base ? base + r.top * stride + r.left : nullptr;
++  }
++
++  void fill(RNG& rng, int maxval)
++  {
++    for (int i = 0; i < stride * rows; i++) base[i] = (pixel_t)rng.range(0, maxval);
++  }
++
++  int stride, rows;
++  GuardedBuffer buf;
++  pixel_t* base = nullptr;
++  pixel_t* block = nullptr;
++};
++
++
++const int kSizes[] = { 2, 4, 6, 8, 12, 16, 24, 32, 48, 64 };
++const int kLumaSizes[] = { 4, 8, 12, 16, 24, 32, 48, 64 };
++
++constexpr int16_t kSentinel16 = 0x5A5A;
++
++
++struct Report
++{
++  bool quiet;
++  int cases = 0;
++  int failures = 0;
++
++  void fail(const char* what, int w, int h, int a, int b, int bd, size_t idx, int ref, int got)
++  {
++    failures++;
++    if (!quiet && failures <= 10) {
++      printf("\n  MISMATCH %s w=%d h=%d (%d,%d) bd=%d idx=%zu ref=%d acc=%d",
++             what, w, h, a, b, bd, idx, ref, got);
++    }
++  }
++};
++
++template <class T>
++bool compareBuffers(const std::vector<T>& ref, const std::vector<T>& acc, Report& rep,
++                    const char* what, int w, int h, int a, int b, int bd)
++{
++  rep.cases++;
++  for (size_t i = 0; i < ref.size(); i++) {
++    if (ref[i] != acc[i]) {
++      rep.fail(what, w, h, a, b, bd, i, (int)ref[i], (int)acc[i]);
++      return false;
++    }
++  }
++  return true;
++}
++
++
++// ------------------------------------------------------------------------
++// Interpolation
++// ------------------------------------------------------------------------
++
++template <class pixel_t>
++void testInterpolation(const acceleration_functions& ref, const acceleration_functions& acc,
++                       int bd, RNG& rng, Report& rep)
++{
++  // En plus de la plage normale, on teste les pixels « impossibles »
++  // (pleine plage du type) pour valider l'exactitude de l'arithmétique modulaire.
++  const int maxNormal  = (1 << bd) - 1;
++  const int maxGarbage = (sizeof(pixel_t) == 1) ? 255 : 65535;
++
++  std::vector<int16_t> mc(64 * (64 + 7));
++
++  for (int luma = 0; luma <= 1; luma++) {
++    const int* sizes = luma ? kLumaSizes : kSizes;
++    const int nSizes = luma ? (int)(sizeof(kLumaSizes)/sizeof(int)) : (int)(sizeof(kSizes)/sizeof(int));
++    const int nFrac = luma ? 4 : 8;
++
++    for (int iw = 0; iw < nSizes; iw++)
++      for (int ih = 0; ih < nSizes; ih++)
++        for (int xF = 0; xF < nFrac; xF++)
++          for (int yF = 0; yF < nFrac; yF++)
++            for (int guardAfter = 0; guardAfter <= 1; guardAfter++)
++              for (int garbage = 0; garbage <= 1; garbage++) {
++                const int w = sizes[iw], h = sizes[ih];
++                const Region r = luma ? qpelRegion(xF, yF) : epelRegion(xF, yF);
++
++                Source<pixel_t> src(w, h, r, guardAfter != 0);
++                if (!src.block) continue;
++                src.fill(rng, garbage ? maxGarbage : maxNormal);
++
++                const int outStride = w + 3;   // pas volontairement non multiple de 8
++                std::vector<int16_t> outRef((size_t)h * outStride, kSentinel16);
++                std::vector<int16_t> outAcc((size_t)h * outStride, kSentinel16);
++
++                auto run = [&](const acceleration_functions& f, std::vector<int16_t>& out) {
++                  if (luma) {
++                    f.put_hevc_qpel(out.data(), outStride, src.block, src.stride,
++                                    w, h, mc.data(), xF, yF, bd);
++                  }
++                  else if (xF && yF) {
++                    f.put_hevc_epel_hv(out.data(), outStride, src.block, src.stride,
++                                       w, h, xF, yF, mc.data(), bd);
++                  }
++                  else if (xF) {
++                    f.put_hevc_epel_h(out.data(), outStride, src.block, src.stride,
++                                      w, h, xF, yF, mc.data(), bd);
++                  }
++                  else if (yF) {
++                    f.put_hevc_epel_v(out.data(), outStride, src.block, src.stride,
++                                      w, h, xF, yF, mc.data(), bd);
++                  }
++                  else {
++                    f.put_hevc_epel(out.data(), outStride, src.block, src.stride,
++                                    w, h, 0, 0, nullptr, bd);
++                  }
++                };
++
++                run(ref, outRef);
++                run(acc, outAcc);
++                compareBuffers(outRef, outAcc, rep, luma ? "qpel" : "epel", w, h, xF, yF, bd);
++              }
++  }
++}
++
++
++// ------------------------------------------------------------------------
++// Prédiction pondérée
++// ------------------------------------------------------------------------
++
++template <class pixel_t>
++void testWeighted(const acceleration_functions& ref, const acceleration_functions& acc,
++                  int bd, RNG& rng, Report& rep)
++{
++  const int shift1 = (14 - bd > 2) ? 14 - bd : 2;
++  const int offScale = 1 << (bd - 8);   // WpOffsetBdShift sans high_precision
++
++  for (int iw = 0; iw < (int)(sizeof(kSizes)/sizeof(int)); iw++)
++    for (int ih = 0; ih < (int)(sizeof(kSizes)/sizeof(int)); ih++)
++      for (int scen = 0; scen < 3; scen++) {
++        const int w = kSizes[iw], h = kSizes[ih];
++        const int stride = w + 5;
++
++        // Intermédiaires : plage réaliste, pleine plage int16, ou extrêmes.
++        std::vector<int16_t> s1((size_t)h * stride), s2((size_t)h * stride);
++        for (size_t i = 0; i < s1.size(); i++) {
++          switch (scen) {
++          case 0:  s1[i] = (int16_t)rng.range(-10000, 26000); s2[i] = (int16_t)rng.range(-10000, 26000); break;
++          case 1:  s1[i] = (int16_t)rng.range(-32768, 32767); s2[i] = (int16_t)rng.range(-32768, 32767); break;
++          default: s1[i] = (rng.next() & 1) ? 32767 : -32768;  s2[i] = (rng.next() & 1) ? 32767 : -32768; break;
++          }
++        }
++
++        const int denom = rng.range(0, 7);
++        const int log2WD = denom + shift1;
++        const int w1 = (1 << denom) + rng.range(-128, 127);
++        const int w2 = (1 << denom) + rng.range(-128, 127);
++        const int o1 = rng.range(-128, 127) * offScale;
++        const int o2 = rng.range(-128, 127) * offScale;
++
++        for (int kind = 0; kind < 4; kind++) {
++          std::vector<pixel_t> dRef((size_t)h * stride, (pixel_t)0xA5);
++          std::vector<pixel_t> dAcc((size_t)h * stride, (pixel_t)0xA5);
++
++          auto run = [&](const acceleration_functions& f, std::vector<pixel_t>& d) {
++            switch (kind) {
++            case 0: f.put_unweighted_pred(d.data(), stride, s1.data(), stride, w, h, bd); break;
++            case 1: f.put_weighted_pred_avg(d.data(), stride, s1.data(), s2.data(), stride, w, h, bd); break;
++            case 2: f.put_weighted_pred(d.data(), stride, s1.data(), stride, w, h, w1, o1, log2WD, bd); break;
++            default: f.put_weighted_bipred(d.data(), stride, s1.data(), s2.data(), stride, w, h,
++                                           w1, o1, w2, o2, log2WD, bd); break;
++            }
++          };
++
++          run(ref, dRef);
++          run(acc, dAcc);
++          static const char* names[4] = { "unweighted", "avg", "weighted", "bipred" };
++          compareBuffers(dRef, dAcc, rep, names[kind], w, h, scen, log2WD, bd);
++        }
++      }
++}
++
++} // namespace
++
++
++class MotionTest : public Test
++{
++public:
++  const char* getName() const { return "motion"; }
++  const char* getDescription() const {
++    return "compare NEON64 motion compensation against scalar fallback (bit-exact, guard pages)";
++  }
++
++  bool work(bool quiet)
++  {
++    acceleration_functions ref, acc;
++    init_acceleration_functions_fallback(&ref);
++    init_acceleration_functions_fallback(&acc);
++
++    const char* impl = nullptr;
++#if HAVE_ARM64
++    if (arm64_has_neon()) {
++      init_acceleration_functions_arm64(&acc);
++      impl = "NEON64";
++    }
++#endif
++
++    if (!impl) {
++      // Autres architectures : rien à comparer sous ce contrat strict (voir
++      // l'en-tête du fichier). Le test passe sans rien faire.
++      if (!quiet) printf("no NEON64 motion compensation in this build, nothing to compare\n");
++      return true;
++    }
++
++    Report rep;
++    rep.quiet = quiet;
++    RNG rng(0xDE265u);
++
++    testInterpolation<uint8_t>(ref, acc, 8, rng, rep);
++    testWeighted<uint8_t>(ref, acc, 8, rng, rep);
++
++    for (int bd : { 9, 10, 12 }) {
++      testInterpolation<uint16_t>(ref, acc, bd, rng, rep);
++      testWeighted<uint16_t>(ref, acc, bd, rng, rep);
++    }
++
++    if (!quiet) {
++      printf("%s: %d cases, %d failures\n", impl, rep.cases, rep.failures);
++    }
++    return rep.failures == 0;
++  }
++} motiontest;
+diff --git a/dev-tools/tests.cc b/dev-tools/tests.cc
+index e07c777..8a34b9c 100644
+--- a/dev-tools/tests.cc
++++ b/dev-tools/tests.cc
+@@ -49,12 +49,15 @@ public:
+ 
+ int main(int argc,char** argv)
+ {
++  // Code de sortie non nul en cas d'échec : indispensable pour la CI et pour
++  // le script de paquet (scripts/build-deb.sh), qui s'arrêtent sur erreur.
++  bool ok;
+   if (argc>=2) {
+-    Test::runTest(argv[1]);
++    ok = Test::runTest(argv[1]);
+   }
+   else {
+-    Test::runAllTests();
++    ok = Test::runAllTests();
+   }
+ 
+-  return 0;
++  return ok ? 0 : 1;
+ }
+diff --git a/dev-tools/tests.h b/dev-tools/tests.h
+index dc0c7b5..b31ed54 100644
+--- a/dev-tools/tests.h
++++ b/dev-tools/tests.h
+@@ -37,24 +37,30 @@ public:
+   virtual const char* getDescription() const { return "no description"; }
+   virtual bool work(bool quiet=false) = 0;
+ 
+-  static void runTest(const char* name) {
++  // Lance un test par son nom. Renvoie false si le test échoue ou n'existe pas
++  // (un nom mal orthographié ne doit pas passer pour un succès en CI).
++  static bool runTest(const char* name) {
+     Test* t = s_firstTest;
+     while (t) {
+       if (strcmp(t->getName(), name)==0) {
+-        t->work();
+-        break;
++        return t->work();
+       }
+       t=t->next;
+     }
++    fprintf(stderr, "unknown test: %s\n", name);
++    return false;
+   }
+ 
+-  static void runAllTests() {
++  // Lance tous les tests. Renvoie false si au moins un test échoue.
++  static bool runAllTests() {
++    bool allPassed = true;
+     Test* t = s_firstTest;
+     while (t) {
+       printf("%s ... ",t->getName());
+       fflush(stdout);
+       if (t->work(true) == false) {
+         printf("*** FAILED ***\n");
++        allPassed = false;
+       }
+       else {
+         printf("passed\n");
+@@ -62,6 +68,7 @@ public:
+ 
+       t=t->next;
+     }
++    return allPassed;
+   }
+ 
+ public:
+diff --git a/libde265/CMakeLists.txt b/libde265/CMakeLists.txt
+index a714f72..2689c43 100644
+--- a/libde265/CMakeLists.txt
++++ b/libde265/CMakeLists.txt
+@@ -114,7 +114,12 @@ if(HAVE_ARM32)
+   add_subdirectory (arm32)
+ endif()
+ 
+-add_library(de265 ${libde265_sources} ${libde265_public_headers} ${ENCODER_OBJECTS} ${X86_OBJECTS} ${ARM32_OBJECTS})
++# AArch64 : noyaux NEON (intrinsèques), voir arm64/CMakeLists.txt
++if(HAVE_ARM64)
++  add_subdirectory (arm64)
++endif()
++
++add_library(de265 ${libde265_sources} ${libde265_public_headers} ${ENCODER_OBJECTS} ${X86_OBJECTS} ${ARM32_OBJECTS} ${ARM64_OBJECTS})
+ target_include_directories(de265 PRIVATE ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+ target_link_libraries(de265 PRIVATE Threads::Threads)
+ if(UNIX)
+diff --git a/libde265/arm64/CMakeLists.txt b/libde265/arm64/CMakeLists.txt
+new file mode 100644
+index 0000000..b3fe8d0
+--- /dev/null
++++ b/libde265/arm64/CMakeLists.txt
+@@ -0,0 +1,19 @@
++# Accélération NEON AArch64 (ARMv8-A et ultérieurs : Cortex-A53/A55/A72/A76,
++# Cortex-A520/A720 du CIX CD8180, Neoverse, Apple M*, ...).
++#
++# Advanced SIMD fait partie de la base obligatoire d'AArch64 : aucun drapeau
++# de compilation spécifique n'est nécessaire (contrairement à arm32 et à
++# -mfpu=neon). Le code reste donc exécutable sur tout processeur ARMv8-A, et
++# l'option DE265_ARM64_TUNE (CMakeLists.txt racine) ne fait qu'ajuster
++# l'ordonnancement des instructions pour un cœur donné.
++
++set(arm64_sources
++  arm64.cc
++  arm64.h
++  neon-motion.cc
++  neon-motion.h
++)
++
++add_library(arm64 OBJECT ${arm64_sources})
++
++set(ARM64_OBJECTS $<TARGET_OBJECTS:arm64> PARENT_SCOPE)
+diff --git a/libde265/arm64/arm64.cc b/libde265/arm64/arm64.cc
+new file mode 100644
+index 0000000..f3a633d
+--- /dev/null
++++ b/libde265/arm64/arm64.cc
+@@ -0,0 +1,61 @@
++/*
++ * H.265 video codec.
++ * Copyright (c) 2013-2014 struktur AG, Dirk Farin <farin@struktur.de>
++ *
++ * This file is part of libde265.
++ *
++ * libde265 is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Lesser General Public License as
++ * published by the Free Software Foundation, either version 3 of
++ * the License, or (at your option) any later version.
++ *
++ * libde265 is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with libde265.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#include "arm64.h"
++#include "neon-motion.h"
++
++#if defined(__linux__)
++#include <sys/auxv.h>
++#endif
++
++#ifndef HWCAP_ASIMD
++#define HWCAP_ASIMD (1 << 1)   // valeur de l'ABI Linux AArch64 (asm/hwcap.h)
++#endif
++
++
++bool arm64_has_neon()
++{
++#if defined(__linux__) && defined(__aarch64__)
++  // Détection à l'exécution via le vecteur auxiliaire fourni par le noyau.
++  // Coût négligeable (lecture d'une valeur déjà en mémoire), appelé une seule
++  // fois par contexte de décodage.
++  return (getauxval(AT_HWCAP) & HWCAP_ASIMD) != 0;
++#elif defined(__ARM_NEON) || defined(_M_ARM64)
++  // Autres OS AArch64 (macOS, Windows on ARM, BSD) : NEON fait partie de la
++  // base obligatoire de l'architecture pour ces plateformes.
++  return true;
++#else
++  return false;
++#endif
++}
++
++
++void init_acceleration_functions_arm64(struct acceleration_functions* accel)
++{
++  if (!arm64_has_neon()) {
++    return;  // on garde les fonctions scalaires
++  }
++
++  init_acceleration_functions_neon64_motion(accel);
++}
+diff --git a/libde265/arm64/arm64.h b/libde265/arm64/arm64.h
+new file mode 100644
+index 0000000..6e74f6a
+--- /dev/null
++++ b/libde265/arm64/arm64.h
+@@ -0,0 +1,49 @@
++/*
++ * H.265 video codec.
++ * Copyright (c) 2013-2014 struktur AG, Dirk Farin <farin@struktur.de>
++ *
++ * This file is part of libde265.
++ *
++ * libde265 is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Lesser General Public License as
++ * published by the Free Software Foundation, either version 3 of
++ * the License, or (at your option) any later version.
++ *
++ * libde265 is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with libde265.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*
++ * Point d'entrée de l'accélération AArch64 (ARMv8-A / ARMv9-A, 64 bits).
++ *
++ * Décision d'architecture : ce module est volontairement séparé de arm32/.
++ *  - arm32/ contient de l'assembleur NEON AArch32 (syntaxe et registres
++ *    incompatibles avec AArch64) : il ne peut pas être réutilisé tel quel.
++ *  - arm64/ utilise les intrinsèques ACLE (<arm_neon.h>), portables entre
++ *    GCC et Clang, lisibles, et que le compilateur ordonnance lui-même pour
++ *    le cœur cible (-mtune=cortex-a720 pour le CIX CD8180 par exemple).
++ */
++
++#ifndef LIBDE265_ARM64_H
++#define LIBDE265_ARM64_H
++
++#include "acceleration.h"
++
++// Remplace, dans la table 'accel', les fonctions pour lesquelles une version
++// NEON AArch64 existe. La table doit avoir été préalablement remplie par
++// init_acceleration_functions_fallback() : les fonctions non accélérées
++// restent ainsi sur l'implémentation scalaire de référence.
++//
++// Ne fait rien si le processeur n'annonce pas Advanced SIMD (cas théorique :
++// ASIMD est obligatoire dans l'ABI Linux AArch64, mais on reste défensif).
++void init_acceleration_functions_arm64(struct acceleration_functions* accel);
++
++// Indique si les noyaux NEON AArch64 peuvent être utilisés sur ce processeur.
++bool arm64_has_neon();
++
++#endif  // LIBDE265_ARM64_H
+diff --git a/libde265/arm64/neon-motion.cc b/libde265/arm64/neon-motion.cc
+new file mode 100644
+index 0000000..6c160d5
+--- /dev/null
++++ b/libde265/arm64/neon-motion.cc
+@@ -0,0 +1,1086 @@
++/*
++ * H.265 video codec.
++ * Copyright (c) 2013-2014 struktur AG, Dirk Farin <farin@struktur.de>
++ *
++ * This file is part of libde265.
++ *
++ * libde265 is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Lesser General Public License as
++ * published by the Free Software Foundation, either version 3 of
++ * the License, or (at your option) any later version.
++ *
++ * libde265 is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with libde265.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*
++ * Compensation de mouvement en NEON AArch64 (intrinsèques ACLE).
++ *
++ * ------------------------------------------------------------------------
++ * Principes de conception (communs à tout le fichier)
++ * ------------------------------------------------------------------------
++ *
++ * 1. Bit-exactitude.
++ *    Chaque noyau produit exactement le même résultat que sa référence de
++ *    fallback-motion.cc, y compris sur des données « impossibles » (pixels
++ *    hors plage dans une image corrompue). C'est vérifié de façon exhaustive
++ *    (toutes tailles, toutes fractions, données aléatoires) par
++ *    dev-tools/test-motion.cc. Les astuces arithmétiques utilisées sont
++ *    justifiées à l'endroit où elles apparaissent.
++ *
++ * 2. Aucune lecture hors zone.
++ *    Les implémentations SIMD classiques lisent 16 octets d'un coup et
++ *    débordent de quelques octets au-delà du bloc utile. Ici, chaque
++ *    chargement ne couvre QUE des échantillons que la version scalaire lit
++ *    aussi : blocs de 8, puis un bloc de 4 (chargement 32 bits exact), puis
++ *    reste scalaire. Coût : quelques chargements de plus (les cœurs
++ *    Cortex-A720 du CIX CD8180 ont 3 ports de chargement, c'est négligeable),
++ *    gain : aucune dépendance au remplissage (MEMORY_PADDING) des plans
++ *    image, y compris pour les allocateurs d'images fournis par l'application.
++ *
++ * 3. Tampons bornés.
++ *    Les blocs de prédiction font au plus 64x64 (MAX_CU_SIZE). Le tampon
++ *    intermédiaire est alloué sur la pile avec cette taille maximale ; toute
++ *    taille supérieure (impossible avec un flux conforme, mais on reste
++ *    défensif) est renvoyée vers l'implémentation scalaire au lieu de
++ *    déborder.
++ *
++ * 4. Lisibilité.
++ *    Les coefficients des filtres sont des constantes de compilation
++ *    (templates) : le compilateur déroule les boucles de taps et choisit
++ *    directement umlal/umlsl. Aucun assembleur à maintenir.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#include "neon-motion.h"
++#include "fallback-motion.h"
++#include "util.h"
++
++#include <arm_neon.h>
++#include <string.h>
++#include <algorithm>
++
++
++// Déroulage complet des petites boucles de taps (7 ou 8 itérations).
++#if defined(__clang__)
++#define DE265_UNROLL _Pragma("unroll")
++#elif defined(__GNUC__)
++#define DE265_UNROLL _Pragma("GCC unroll 8")
++#else
++#define DE265_UNROLL
++#endif
++
++
++namespace {
++
++// Taille maximale d'un bloc de prédiction (MAX_CU_SIZE dans motion.cc).
++constexpr int kMaxPb = 64;
++// Tampon intermédiaire H→V : 64 colonnes, 64 lignes + 7 lignes de contexte
++// pour le filtre vertical 8 taps.
++constexpr int kTmpStride = kMaxPb;
++constexpr int kTmpRows   = kMaxPb + 7;
++
++
++// ------------------------------------------------------------------------
++// Coefficients des filtres d'interpolation (spec. tableaux 8-11 et 8-12)
++// ------------------------------------------------------------------------
++
++// Filtre luma : 'start' est la position du premier tap par rapport à
++// l'échantillon de sortie, 'n' le nombre de taps non nuls. On ne lit ainsi
++// que les échantillons réellement utilisés (cf. extra_before/extra_after de
++// fallback-motion.cc : 3/3, 3/4, 2/4).
++struct QpelTaps { int start; int n; int c[8]; };
++
++constexpr QpelTaps kQpel[4] = {
++  {  0, 1, {  1,  0,   0,  0,   0,   0,  0,  0 } },  // fraction 0 : copie (non filtrée)
++  { -3, 7, { -1,  4, -10, 58,  17,  -5,  1,  0 } },  // 1/4
++  { -3, 8, { -1,  4, -11, 40,  40, -11,  4, -1 } },  // 1/2
++  { -2, 7, {  1, -5,  17, 58, -10,   4, -1,  0 } },  // 3/4
++};
++
++// Filtre chroma 4 taps, premier tap à -1. Pour toutes les fractions 1..7,
++// le signe des coefficients est (-, +, +, -) : on exploite cette propriété
++// pour travailler en arithmétique non signée (voir epel_u8/epel_u16).
++constexpr int kEpelStart = -1;
++constexpr int kEpel[8][4] = {
++  {  0, 64,  0,  0 },
++  { -2, 58, 10, -2 },
++  { -4, 54, 16, -2 },
++  { -6, 46, 28, -4 },
++  { -4, 36, 36, -4 },
++  { -4, 28, 46, -6 },
++  { -2, 16, 54, -4 },
++  { -2, 10, 58, -2 },
++};
++
++
++// ------------------------------------------------------------------------
++// Utilitaires de chargement / stockage exacts
++// ------------------------------------------------------------------------
++
++// Charge exactement 4 octets (pas de sur-lecture), dupliqués dans les deux
++// moitiés du vecteur. memcpy est compilé en un unique 'ldr s' ; il évite toute
++// hypothèse d'alignement sur le pointeur.
++inline uint8x8_t load4_u8(const uint8_t* p)
++{
++  uint32_t v;
++  memcpy(&v, p, 4);
++  return vreinterpret_u8_u32(vdup_n_u32(v));
++}
++
++// Stocke exactement 4 octets (voie basse du vecteur).
++inline void store4_u8(uint8_t* p, uint8x8_t v)
++{
++  const uint32_t w = vget_lane_u32(vreinterpret_u32_u8(v), 0);
++  memcpy(p, &w, 4);
++}
++
++// Parcours d'une ligne de 'w' échantillons : blocs de 8, puis au plus un bloc
++// de 4, puis le reste (largeurs chroma 2, 6, 12, 24...) en scalaire.
++// Les lambdas sont intégrées par le compilateur (aucun appel indirect).
++template <class F8, class F4, class F1>
++inline void for_each_chunk(int w, F8&& f8, F4&& f4, F1&& f1)
++{
++  int x = 0;
++  for (; x + 8 <= w; x += 8) f8(x);
++  for (; x + 4 <= w; x += 4) f4(x);
++  for (; x < w; x++)         f1(x);
++}
++
++
++// ------------------------------------------------------------------------
++// Filtres élémentaires
++// ------------------------------------------------------------------------
++
++// Somme pondérée luma sur des pixels 8 bits, sans décalage.
++//
++// Astuce : on multiplie des octets non signés par |coefficient| avec
++// umlal/umlsl (accumulateur 16 bits non signé, arithmétique modulo 2^16).
++// Le résultat exact tient dans [-6120, 22440] ⊂ int16 ; l'arithmétique
++// modulaire donne donc, une fois réinterprétée en int16, exactement la
++// valeur que calcule la version scalaire en 'int'. C'est la technique la plus
++// économique (une seule instruction par tap pour 8 pixels).
++template <int F, bool FOUR>
++inline int16x8_t qpel_u8(const uint8_t* first, ptrdiff_t step)
++{
++  constexpr QpelTaps T = kQpel[F];
++  uint16x8_t acc = vdupq_n_u16(0);
++
++  DE265_UNROLL
++  for (int k = 0; k < T.n; k++) {
++    const uint8_t* q = first + k * step;
++    const uint8x8_t v = FOUR ? load4_u8(q) : vld1_u8(q);
++    const int c = T.c[k];
++    if (c > 0) acc = vmlal_u8(acc, v, vdup_n_u8(static_cast<uint8_t>(c)));
++    else       acc = vmlsl_u8(acc, v, vdup_n_u8(static_cast<uint8_t>(-c)));
++  }
++  return vreinterpretq_s16_u16(acc);
++}
++
++// Somme pondérée luma sur des pixels 9..16 bits, puis décalage arithmétique
++// à droite de 'shift' (passé sous forme de vecteur -shift pour sshl).
++//
++// Même astuce modulaire, en 32 bits : |somme| <= 88 * 65535 < 2^31, donc la
++// réinterprétation en int32 est exacte même pour des pixels hors plage
++// (image corrompue). La conversion finale int32 -> int16 par xtn tronque comme
++// la conversion implicite de la version scalaire.
++template <int F, bool FOUR>
++inline int16x8_t qpel_u16(const uint16_t* first, ptrdiff_t step, int32x4_t nshift)
++{
++  constexpr QpelTaps T = kQpel[F];
++  uint32x4_t lo = vdupq_n_u32(0);
++  uint32x4_t hi = vdupq_n_u32(0);
++
++  DE265_UNROLL
++  for (int k = 0; k < T.n; k++) {
++    const uint16_t* q = first + k * step;
++    const int c = T.c[k];
++    const uint16_t a = static_cast<uint16_t>(c > 0 ? c : -c);
++    if (FOUR) {
++      const uint16x4_t v = vld1_u16(q);
++      lo = (c > 0) ? vmlal_n_u16(lo, v, a) : vmlsl_n_u16(lo, v, a);
++    }
++    else {
++      const uint16x8_t v = vld1q_u16(q);
++      lo = (c > 0) ? vmlal_n_u16(lo, vget_low_u16(v), a) : vmlsl_n_u16(lo, vget_low_u16(v), a);
++      hi = (c > 0) ? vmlal_high_n_u16(hi, v, a)          : vmlsl_high_n_u16(hi, v, a);
++    }
++  }
++
++  const int16x4_t rlo = vmovn_s32(vshlq_s32(vreinterpretq_s32_u32(lo), nshift));
++  if (FOUR) return vcombine_s16(rlo, vdup_n_s16(0));
++  const int16x4_t rhi = vmovn_s32(vshlq_s32(vreinterpretq_s32_u32(hi), nshift));
++  return vcombine_s16(rlo, rhi);
++}
++
++// Filtre vertical luma sur le tampon intermédiaire (int16 signé), avec
++// accumulation 32 bits (smlal) puis décalage arithmétique.
++template <int F, bool FOUR>
++inline int16x8_t qpel_s16(const int16_t* first, ptrdiff_t step, int32x4_t nshift)
++{
++  constexpr QpelTaps T = kQpel[F];
++  int32x4_t lo = vdupq_n_s32(0);
++  int32x4_t hi = vdupq_n_s32(0);
++
++  DE265_UNROLL
++  for (int k = 0; k < T.n; k++) {
++    const int16_t* q = first + k * step;
++    const int16_t c = static_cast<int16_t>(T.c[k]);
++    if (FOUR) {
++      lo = vmlal_n_s16(lo, vld1_s16(q), c);
++    }
++    else {
++      const int16x8_t v = vld1q_s16(q);
++      lo = vmlal_n_s16(lo, vget_low_s16(v), c);
++      hi = vmlal_high_n_s16(hi, v, c);
++    }
++  }
++
++  const int16x4_t rlo = vmovn_s32(vshlq_s32(lo, nshift));
++  if (FOUR) return vcombine_s16(rlo, vdup_n_s16(0));
++  return vcombine_s16(rlo, vmovn_s32(vshlq_s32(hi, nshift)));
++}
++
++// Versions scalaires (restes de ligne) : même formule que fallback-motion.cc.
++template <int F, class T>
++inline int qpel_scalar(const T* first, ptrdiff_t step)
++{
++  int s = 0;
++  for (int k = 0; k < kQpel[F].n; k++) {
++    s += kQpel[F].c[k] * first[k * step];
++  }
++  return s;
++}
++
++
++// Coefficients chroma préparés pour un appel (fraction connue à l'exécution).
++struct EpelCoef
++{
++  int c[4];        // coefficients signés (pour le scalaire et le filtre int16)
++  uint16_t a[4];   // valeurs absolues (pour les filtres non signés)
++};
++
++inline EpelCoef make_epel_coef(int frac)
++{
++  EpelCoef e;
++  for (int k = 0; k < 4; k++) {
++    e.c[k] = kEpel[frac][k];
++    e.a[k] = static_cast<uint16_t>(kEpel[frac][k] < 0 ? -kEpel[frac][k] : kEpel[frac][k]);
++  }
++  return e;
++}
++
++// Filtre chroma sur pixels 8 bits, sans décalage. Signes fixes (-,+,+,-) :
++//   acc = b*p1 + c*p2 - a*p0 - d*p3   (modulo 2^16, exact, cf. qpel_u8)
++template <bool FOUR>
++inline int16x8_t epel_u8(const uint8_t* first, ptrdiff_t step, const EpelCoef& e)
++{
++  const uint8x8_t p0 = FOUR ? load4_u8(first)            : vld1_u8(first);
++  const uint8x8_t p1 = FOUR ? load4_u8(first + step)     : vld1_u8(first + step);
++  const uint8x8_t p2 = FOUR ? load4_u8(first + 2 * step) : vld1_u8(first + 2 * step);
++  const uint8x8_t p3 = FOUR ? load4_u8(first + 3 * step) : vld1_u8(first + 3 * step);
++
++  uint16x8_t acc = vmull_u8(p1, vdup_n_u8(static_cast<uint8_t>(e.a[1])));
++  acc = vmlal_u8(acc, p2, vdup_n_u8(static_cast<uint8_t>(e.a[2])));
++  acc = vmlsl_u8(acc, p0, vdup_n_u8(static_cast<uint8_t>(e.a[0])));
++  acc = vmlsl_u8(acc, p3, vdup_n_u8(static_cast<uint8_t>(e.a[3])));
++  return vreinterpretq_s16_u16(acc);
++}
++
++// Filtre chroma sur pixels 9..16 bits (non signés), accumulation 32 bits
++// modulaire puis décalage arithmétique.
++template <bool FOUR>
++inline int16x8_t epel_u16(const uint16_t* first, ptrdiff_t step, const EpelCoef& e,
++                          int32x4_t nshift)
++{
++  uint32x4_t lo = vdupq_n_u32(0);
++  uint32x4_t hi = vdupq_n_u32(0);
++
++  DE265_UNROLL
++  for (int k = 0; k < 4; k++) {
++    const uint16_t* q = first + k * step;
++    const bool pos = (k == 1 || k == 2);
++    if (FOUR) {
++      const uint16x4_t v = vld1_u16(q);
++      lo = pos ? vmlal_n_u16(lo, v, e.a[k]) : vmlsl_n_u16(lo, v, e.a[k]);
++    }
++    else {
++      const uint16x8_t v = vld1q_u16(q);
++      lo = pos ? vmlal_n_u16(lo, vget_low_u16(v), e.a[k]) : vmlsl_n_u16(lo, vget_low_u16(v), e.a[k]);
++      hi = pos ? vmlal_high_n_u16(hi, v, e.a[k])          : vmlsl_high_n_u16(hi, v, e.a[k]);
++    }
++  }
++
++  const int16x4_t rlo = vmovn_s32(vshlq_s32(vreinterpretq_s32_u32(lo), nshift));
++  if (FOUR) return vcombine_s16(rlo, vdup_n_s16(0));
++  return vcombine_s16(rlo, vmovn_s32(vshlq_s32(vreinterpretq_s32_u32(hi), nshift)));
++}
++
++// Filtre chroma vertical sur le tampon intermédiaire int16 signé.
++template <bool FOUR>
++inline int16x8_t epel_s16(const int16_t* first, ptrdiff_t step, const EpelCoef& e,
++                          int32x4_t nshift)
++{
++  int32x4_t lo = vdupq_n_s32(0);
++  int32x4_t hi = vdupq_n_s32(0);
++
++  DE265_UNROLL
++  for (int k = 0; k < 4; k++) {
++    const int16_t* q = first + k * step;
++    const int16_t c = static_cast<int16_t>(e.c[k]);
++    if (FOUR) {
++      lo = vmlal_n_s16(lo, vld1_s16(q), c);
++    }
++    else {
++      const int16x8_t v = vld1q_s16(q);
++      lo = vmlal_n_s16(lo, vget_low_s16(v), c);
++      hi = vmlal_high_n_s16(hi, v, c);
++    }
++  }
++
++  const int16x4_t rlo = vmovn_s32(vshlq_s32(lo, nshift));
++  if (FOUR) return vcombine_s16(rlo, vdup_n_s16(0));
++  return vcombine_s16(rlo, vmovn_s32(vshlq_s32(hi, nshift)));
++}
++
++template <class T>
++inline int epel_scalar(const T* first, ptrdiff_t step, const EpelCoef& e)
++{
++  return e.c[0] * first[0] + e.c[1] * first[step] + e.c[2] * first[2 * step] + e.c[3] * first[3 * step];
++}
++
++
++// Raccourcis de stockage d'un résultat int16 (8 ou 4 valeurs).
++inline void st8(int16_t* p, int16x8_t v) { vst1q_s16(p, v); }
++inline void st4(int16_t* p, int16x8_t v) { vst1_s16(p, vget_low_s16(v)); }
++
++
++// ========================================================================
++// Copies plein-pixel
++// ========================================================================
++
++// out = pixel << 6 (8 bits). ushll élargit et décale en une instruction.
++void copy_shift6_8(int16_t* out, ptrdiff_t out_stride,
++                   const uint8_t* src, ptrdiff_t src_stride, int w, int h)
++{
++  for (int y = 0; y < h; y++) {
++    const uint8_t* s = src + y * src_stride;
++    int16_t* o = out + y * out_stride;
++
++    for_each_chunk(w,
++      [&](int x) { st8(o + x, vreinterpretq_s16_u16(vshll_n_u8(vld1_u8(s + x), 6))); },
++      [&](int x) { st4(o + x, vreinterpretq_s16_u16(vshll_n_u8(load4_u8(s + x), 6))); },
++      [&](int x) { o[x] = static_cast<int16_t>(s[x] << 6); });
++  }
++}
++
++// out = pixel << shift3 (9..16 bits). Le décalage se fait modulo 2^16 comme
++// la conversion int -> int16_t de la version scalaire.
++void copy_shift_16(int16_t* out, ptrdiff_t out_stride,
++                   const uint16_t* src, ptrdiff_t src_stride, int w, int h, int shift)
++{
++  const int16x8_t vs = vdupq_n_s16(static_cast<int16_t>(shift));
++
++  for (int y = 0; y < h; y++) {
++    const uint16_t* s = src + y * src_stride;
++    int16_t* o = out + y * out_stride;
++
++    for_each_chunk(w,
++      [&](int x) { st8(o + x, vreinterpretq_s16_u16(vshlq_u16(vld1q_u16(s + x), vs))); },
++      [&](int x) { vst1_s16(o + x, vreinterpret_s16_u16(vshl_u16(vld1_u16(s + x), vget_low_s16(vs)))); },
++      [&](int x) { o[x] = static_cast<int16_t>(s[x] << shift); });
++  }
++}
++
++
++// ========================================================================
++// Interpolation luma (qpel), 8 bits
++// ========================================================================
++
++typedef void (*qpel8_fn)(int16_t*, ptrdiff_t, const uint8_t*, ptrdiff_t, int, int, int16_t*);
++
++// Table des références scalaires, utilisée pour les tailles hors limites.
++const qpel8_fn kQpel8Fallback[4][4] = {
++  { put_qpel_0_0_fallback, put_qpel_0_1_fallback, put_qpel_0_2_fallback, put_qpel_0_3_fallback },
++  { put_qpel_1_0_fallback, put_qpel_1_1_fallback, put_qpel_1_2_fallback, put_qpel_1_3_fallback },
++  { put_qpel_2_0_fallback, put_qpel_2_1_fallback, put_qpel_2_2_fallback, put_qpel_2_3_fallback },
++  { put_qpel_3_0_fallback, put_qpel_3_1_fallback, put_qpel_3_2_fallback, put_qpel_3_3_fallback },
++};
++
++// Ligne filtrée horizontalement (8 bits, sans décalage : shift1 = 0).
++template <int XF>
++inline void qpel8_h_row(int16_t* o, const uint8_t* s, int w)
++{
++  const uint8_t* f = s + kQpel[XF].start;
++  for_each_chunk(w,
++    [&](int x) { st8(o + x, qpel_u8<XF, false>(f + x, 1)); },
++    [&](int x) { st4(o + x, qpel_u8<XF, true >(f + x, 1)); },
++    [&](int x) { o[x] = static_cast<int16_t>(qpel_scalar<XF>(f + x, 1)); });
++}
++
++template <int XF, int YF>
++void put_qpel_8_neon(int16_t* out, ptrdiff_t out_stride,
++                     const uint8_t* src, ptrdiff_t src_stride,
++                     int w, int h, int16_t* mcbuffer)
++{
++  if (w > kMaxPb || h > kMaxPb) {
++    kQpel8Fallback[XF][YF](out, out_stride, src, src_stride, w, h, mcbuffer);
++    return;
++  }
++
++  if constexpr (XF == 0 && YF == 0) {
++    copy_shift6_8(out, out_stride, src, src_stride, w, h);
++  }
++  else if constexpr (YF == 0) {
++    // Filtre horizontal seul : sortie = somme brute (shift1 = 0 en 8 bits).
++    for (int y = 0; y < h; y++) {
++      qpel8_h_row<XF>(out + y * out_stride, src + y * src_stride, w);
++    }
++  }
++  else if constexpr (XF == 0) {
++    // Filtre vertical seul, directement sur les pixels (vshift = shift1 = 0).
++    for (int y = 0; y < h; y++) {
++      const uint8_t* f = src + (y + kQpel[YF].start) * src_stride;
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, qpel_u8<YF, false>(f + x, src_stride)); },
++        [&](int x) { st4(o + x, qpel_u8<YF, true >(f + x, src_stride)); },
++        [&](int x) { o[x] = static_cast<int16_t>(qpel_scalar<YF>(f + x, src_stride)); });
++    }
++  }
++  else {
++    // Séparable : horizontal vers un tampon int16, puis vertical >> 6.
++    // Le tampon est en ordre ligne (et non transposé comme dans la version
++    // scalaire) pour que les deux passes fassent des accès contigus.
++    alignas(16) int16_t tmp[kTmpRows * kTmpStride];
++    const int rows = h + kQpel[YF].n - 1;
++    const uint8_t* s0 = src + kQpel[YF].start * src_stride;
++
++    for (int r = 0; r < rows; r++) {
++      qpel8_h_row<XF>(tmp + r * kTmpStride, s0 + r * src_stride, w);
++    }
++
++    const int32x4_t ns = vdupq_n_s32(-6);
++    for (int y = 0; y < h; y++) {
++      const int16_t* f = tmp + y * kTmpStride;
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, qpel_s16<YF, false>(f + x, kTmpStride, ns)); },
++        [&](int x) { st4(o + x, qpel_s16<YF, true >(f + x, kTmpStride, ns)); },
++        [&](int x) { o[x] = static_cast<int16_t>(qpel_scalar<YF>(f + x, kTmpStride) >> 6); });
++    }
++  }
++}
++
++
++// ========================================================================
++// Interpolation luma (qpel), 9..12 bits (intermédiaires int16)
++// ========================================================================
++
++typedef void (*qpel16_fn)(int16_t*, ptrdiff_t, const uint16_t*, ptrdiff_t, int, int, int16_t*, int);
++
++void put_qpel_0_0_16_fb(int16_t* o, ptrdiff_t os, const uint16_t* s, ptrdiff_t ss,
++                        int w, int h, int16_t* mc, int bd)
++{
++  put_qpel_0_0_fallback_16<int16_t>(o, os, s, ss, w, h, mc, bd);
++}
++
++const qpel16_fn kQpel16Fallback[4][4] = {
++  { put_qpel_0_0_16_fb,       put_qpel_0_1_fallback_16, put_qpel_0_2_fallback_16, put_qpel_0_3_fallback_16 },
++  { put_qpel_1_0_fallback_16, put_qpel_1_1_fallback_16, put_qpel_1_2_fallback_16, put_qpel_1_3_fallback_16 },
++  { put_qpel_2_0_fallback_16, put_qpel_2_1_fallback_16, put_qpel_2_2_fallback_16, put_qpel_2_3_fallback_16 },
++  { put_qpel_3_0_fallback_16, put_qpel_3_1_fallback_16, put_qpel_3_2_fallback_16, put_qpel_3_3_fallback_16 },
++};
++
++template <int XF>
++inline void qpel16_h_row(int16_t* o, const uint16_t* s, int w, int shift, int32x4_t ns)
++{
++  const uint16_t* f = s + kQpel[XF].start;
++  for_each_chunk(w,
++    [&](int x) { st8(o + x, qpel_u16<XF, false>(f + x, 1, ns)); },
++    [&](int x) { st4(o + x, qpel_u16<XF, true >(f + x, 1, ns)); },
++    [&](int x) { o[x] = static_cast<int16_t>(qpel_scalar<XF>(f + x, 1) >> shift); });
++}
++
++template <int XF, int YF>
++void put_qpel_16_neon(int16_t* out, ptrdiff_t out_stride,
++                      const uint16_t* src, ptrdiff_t src_stride,
++                      int w, int h, int16_t* mcbuffer, int bit_depth)
++{
++  // Ce chemin n'est valable qu'avec des intermédiaires int16 (BitDepth <= 12).
++  if (w > kMaxPb || h > kMaxPb || bit_depth < 9 || bit_depth > MC_MAX_BIT_DEPTH_INT16) {
++    kQpel16Fallback[XF][YF](out, out_stride, src, src_stride, w, h, mcbuffer, bit_depth);
++    return;
++  }
++
++  // shift1 = Min(4, BitDepth - 8) ; shift3 = Max(2, 14 - BitDepth) (spec 8.5.3.3.3.2)
++  const int shift1 = std::min(4, bit_depth - 8);
++  const int32x4_t ns1 = vdupq_n_s32(-shift1);
++
++  if constexpr (XF == 0 && YF == 0) {
++    copy_shift_16(out, out_stride, src, src_stride, w, h, std::max(2, 14 - bit_depth));
++  }
++  else if constexpr (YF == 0) {
++    for (int y = 0; y < h; y++) {
++      qpel16_h_row<XF>(out + y * out_stride, src + y * src_stride, w, shift1, ns1);
++    }
++  }
++  else if constexpr (XF == 0) {
++    // Vertical seul sur pixels : vshift = shift1.
++    //
++    // Subtilité de bit-exactitude : pour xFrac == 0, la référence recopie
++    // d'abord les pixels dans son tampon intermédiaire int16_t (*o = *p), puis
++    // filtre ce tampon. Un pixel > 32767 (image corrompue) y devient négatif.
++    // On reproduit cela en lisant les pixels comme int16 signés (aliasing
++    // uint16_t/int16_t autorisé par le standard) et en utilisant le filtre
++    // signé. Pour des pixels valides (<= 4095), le résultat est identique.
++    for (int y = 0; y < h; y++) {
++      const int16_t* f = reinterpret_cast<const int16_t*>(src + (y + kQpel[YF].start) * src_stride);
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, qpel_s16<YF, false>(f + x, src_stride, ns1)); },
++        [&](int x) { st4(o + x, qpel_s16<YF, true >(f + x, src_stride, ns1)); },
++        [&](int x) { o[x] = static_cast<int16_t>(qpel_scalar<YF>(f + x, src_stride) >> shift1); });
++    }
++  }
++  else {
++    alignas(16) int16_t tmp[kTmpRows * kTmpStride];
++    const int rows = h + kQpel[YF].n - 1;
++    const uint16_t* s0 = src + kQpel[YF].start * src_stride;
++
++    for (int r = 0; r < rows; r++) {
++      qpel16_h_row<XF>(tmp + r * kTmpStride, s0 + r * src_stride, w, shift1, ns1);
++    }
++
++    const int32x4_t ns6 = vdupq_n_s32(-6);
++    for (int y = 0; y < h; y++) {
++      const int16_t* f = tmp + y * kTmpStride;
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, qpel_s16<YF, false>(f + x, kTmpStride, ns6)); },
++        [&](int x) { st4(o + x, qpel_s16<YF, true >(f + x, kTmpStride, ns6)); },
++        [&](int x) { o[x] = static_cast<int16_t>(qpel_scalar<YF>(f + x, kTmpStride) >> 6); });
++    }
++  }
++}
++
++
++// ========================================================================
++// Interpolation chroma (epel)
++// ========================================================================
++
++void put_epel_copy_8_neon(int16_t* out, ptrdiff_t out_stride,
++                          const uint8_t* src, ptrdiff_t src_stride,
++                          int w, int h, int mx, int my, int16_t* mcbuffer)
++{
++  copy_shift6_8(out, out_stride, src, src_stride, w, h);
++}
++
++void put_epel_copy_16_neon(int16_t* out, ptrdiff_t out_stride,
++                           const uint16_t* src, ptrdiff_t src_stride,
++                           int w, int h, int mx, int my, int16_t* mcbuffer, int bit_depth)
++{
++  // shift3 = Max(2, 14 - BitDepth) : pour BitDepth > 12, la valeur décalée ne
++  // tient plus dans int16 et ce sont les variantes _16_32 qui sont appelées.
++  copy_shift_16(out, out_stride, src, src_stride, w, h, std::max(2, 14 - bit_depth));
++}
++
++// Une seule fonction pour les variantes _h, _v et _hv, comme la version
++// scalaire put_epel_hv_fallback (même table de dispatch).
++void put_epel_hv_8_neon(int16_t* out, ptrdiff_t out_stride,
++                        const uint8_t* src, ptrdiff_t src_stride,
++                        int w, int h, int xF, int yF, int16_t* mcbuffer, int bit_depth)
++{
++  if (w > kMaxPb || h > kMaxPb || bit_depth != 8 ||
++      xF < 0 || xF > 7 || yF < 0 || yF > 7 || (xF == 0 && yF == 0)) {
++    // xF == yF == 0 n'est jamais appelé par motion.cc (copie dédiée) : on
++    // laisse la référence traiter ce cas dégénéré pour garder la sémantique.
++    put_epel_hv_fallback<uint8_t, int16_t>(out, out_stride, src, src_stride,
++                                           w, h, xF, yF, mcbuffer, bit_depth);
++    return;
++  }
++
++  if (yF == 0) {
++    // horizontal seul, shift1 = 0
++    const EpelCoef e = make_epel_coef(xF);
++    for (int y = 0; y < h; y++) {
++      const uint8_t* f = src + y * src_stride + kEpelStart;
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, epel_u8<false>(f + x, 1, e)); },
++        [&](int x) { st4(o + x, epel_u8<true >(f + x, 1, e)); },
++        [&](int x) { o[x] = static_cast<int16_t>(epel_scalar(f + x, 1, e)); });
++    }
++  }
++  else if (xF == 0) {
++    // vertical seul sur pixels, vshift = shift1 = 0
++    const EpelCoef e = make_epel_coef(yF);
++    for (int y = 0; y < h; y++) {
++      const uint8_t* f = src + (y + kEpelStart) * src_stride;
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, epel_u8<false>(f + x, src_stride, e)); },
++        [&](int x) { st4(o + x, epel_u8<true >(f + x, src_stride, e)); },
++        [&](int x) { o[x] = static_cast<int16_t>(epel_scalar(f + x, src_stride, e)); });
++    }
++  }
++  else {
++    const EpelCoef eh = make_epel_coef(xF);
++    const EpelCoef ev = make_epel_coef(yF);
++    alignas(16) int16_t tmp[kTmpRows * kTmpStride];
++    const int rows = h + 3;
++    const uint8_t* s0 = src + kEpelStart * src_stride + kEpelStart;
++
++    for (int r = 0; r < rows; r++) {
++      const uint8_t* f = s0 + r * src_stride;
++      int16_t* t = tmp + r * kTmpStride;
++      for_each_chunk(w,
++        [&](int x) { st8(t + x, epel_u8<false>(f + x, 1, eh)); },
++        [&](int x) { st4(t + x, epel_u8<true >(f + x, 1, eh)); },
++        [&](int x) { t[x] = static_cast<int16_t>(epel_scalar(f + x, 1, eh)); });
++    }
++
++    const int32x4_t ns6 = vdupq_n_s32(-6);
++    for (int y = 0; y < h; y++) {
++      const int16_t* f = tmp + y * kTmpStride;
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, epel_s16<false>(f + x, kTmpStride, ev, ns6)); },
++        [&](int x) { st4(o + x, epel_s16<true >(f + x, kTmpStride, ev, ns6)); },
++        [&](int x) { o[x] = static_cast<int16_t>(epel_scalar(f + x, kTmpStride, ev) >> 6); });
++    }
++  }
++}
++
++void put_epel_hv_16_neon(int16_t* out, ptrdiff_t out_stride,
++                         const uint16_t* src, ptrdiff_t src_stride,
++                         int w, int h, int xF, int yF, int16_t* mcbuffer, int bit_depth)
++{
++  if (w > kMaxPb || h > kMaxPb || bit_depth < 9 || bit_depth > MC_MAX_BIT_DEPTH_INT16 ||
++      xF < 0 || xF > 7 || yF < 0 || yF > 7 || (xF == 0 && yF == 0)) {
++    put_epel_hv_fallback<uint16_t, int16_t>(out, out_stride, src, src_stride,
++                                            w, h, xF, yF, mcbuffer, bit_depth);
++    return;
++  }
++
++  const int shift1 = std::min(4, bit_depth - 8);
++  const int32x4_t ns1 = vdupq_n_s32(-shift1);
++
++  if (yF == 0) {
++    const EpelCoef e = make_epel_coef(xF);
++    for (int y = 0; y < h; y++) {
++      const uint16_t* f = src + y * src_stride + kEpelStart;
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, epel_u16<false>(f + x, 1, e, ns1)); },
++        [&](int x) { st4(o + x, epel_u16<true >(f + x, 1, e, ns1)); },
++        [&](int x) { o[x] = static_cast<int16_t>(epel_scalar(f + x, 1, e) >> shift1); });
++    }
++  }
++  else if (xF == 0) {
++    // Vertical seul : même subtilité que put_qpel_16_neon (pixels relus comme
++    // int16 signés, comme le fait le tampon intermédiaire de la référence).
++    const EpelCoef e = make_epel_coef(yF);
++    for (int y = 0; y < h; y++) {
++      const int16_t* f = reinterpret_cast<const int16_t*>(src + (y + kEpelStart) * src_stride);
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, epel_s16<false>(f + x, src_stride, e, ns1)); },
++        [&](int x) { st4(o + x, epel_s16<true >(f + x, src_stride, e, ns1)); },
++        [&](int x) { o[x] = static_cast<int16_t>(epel_scalar(f + x, src_stride, e) >> shift1); });
++    }
++  }
++  else {
++    const EpelCoef eh = make_epel_coef(xF);
++    const EpelCoef ev = make_epel_coef(yF);
++    alignas(16) int16_t tmp[kTmpRows * kTmpStride];
++    const int rows = h + 3;
++    const uint16_t* s0 = src + kEpelStart * src_stride + kEpelStart;
++
++    for (int r = 0; r < rows; r++) {
++      const uint16_t* f = s0 + r * src_stride;
++      int16_t* t = tmp + r * kTmpStride;
++      for_each_chunk(w,
++        [&](int x) { st8(t + x, epel_u16<false>(f + x, 1, eh, ns1)); },
++        [&](int x) { st4(t + x, epel_u16<true >(f + x, 1, eh, ns1)); },
++        [&](int x) { t[x] = static_cast<int16_t>(epel_scalar(f + x, 1, eh) >> shift1); });
++    }
++
++    const int32x4_t ns6 = vdupq_n_s32(-6);
++    for (int y = 0; y < h; y++) {
++      const int16_t* f = tmp + y * kTmpStride;
++      int16_t* o = out + y * out_stride;
++      for_each_chunk(w,
++        [&](int x) { st8(o + x, epel_s16<false>(f + x, kTmpStride, ev, ns6)); },
++        [&](int x) { st4(o + x, epel_s16<true >(f + x, kTmpStride, ev, ns6)); },
++        [&](int x) { o[x] = static_cast<int16_t>(epel_scalar(f + x, kTmpStride, ev) >> 6); });
++    }
++  }
++}
++
++
++// ========================================================================
++// Prédiction pondérée (8.5.3.3.4), sortie 8 bits
++// ========================================================================
++
++// Uni-prédiction par défaut : Clip1((in + 32) >> 6).
++// sqrshrun calcule (in + 32) >> 6 avec arrondi en précision interne étendue
++// (pas de débordement) puis sature dans [0, 255] : identique à Clip1_8bit.
++void put_unweighted_pred_8_neon(uint8_t* dst, ptrdiff_t dst_stride,
++                                const int16_t* src, ptrdiff_t src_stride,
++                                int w, int h)
++{
++  for (int y = 0; y < h; y++) {
++    const int16_t* s = src + y * src_stride;
++    uint8_t* d = dst + y * dst_stride;
++
++    for_each_chunk(w,
++      [&](int x) { vst1_u8(d + x, vqrshrun_n_s16(vld1q_s16(s + x), 6)); },
++      [&](int x) { store4_u8(d + x, vqrshrun_n_s16(vcombine_s16(vld1_s16(s + x), vdup_n_s16(0)), 6)); },
++      [&](int x) { d[x] = static_cast<uint8_t>(Clip1_8bit((s[x] + 32) >> 6)); });
++  }
++}
++
++// Bi-prédiction par défaut : Clip1((a + b + 64) >> 7).
++//
++// a + b peut dépasser int16. On utilise une addition saturante (sqadd) :
++// toute somme >= 32576 donne 255 après (s + 64) >> 7, et toute somme négative
++// donne 0. La saturation à ±32767/-32768 ne change donc jamais le résultat
++// final, ce qui évite d'élargir en 32 bits (2x plus d'instructions).
++void put_weighted_pred_avg_8_neon(uint8_t* dst, ptrdiff_t dst_stride,
++                                  const int16_t* src1, const int16_t* src2,
++                                  ptrdiff_t src_stride, int w, int h)
++{
++  for (int y = 0; y < h; y++) {
++    const int16_t* a = src1 + y * src_stride;
++    const int16_t* b = src2 + y * src_stride;
++    uint8_t* d = dst + y * dst_stride;
++
++    for_each_chunk(w,
++      [&](int x) {
++        vst1_u8(d + x, vqrshrun_n_s16(vqaddq_s16(vld1q_s16(a + x), vld1q_s16(b + x)), 7));
++      },
++      [&](int x) {
++        const int16x4_t s4 = vqadd_s16(vld1_s16(a + x), vld1_s16(b + x));
++        store4_u8(d + x, vqrshrun_n_s16(vcombine_s16(s4, vdup_n_s16(0)), 7));
++      },
++      [&](int x) { d[x] = static_cast<uint8_t>(Clip1_8bit((a[x] + b[x] + 64) >> 7)); });
++  }
++}
++
++// Partie commune des prédictions pondérées explicites : résultat int32 par
++// voie, à saturer ensuite. Les poids |w| <= 255 tiennent dans int16
++// (bornes vérifiées par le parseur, slice.cc), d'où smlal 16x16 -> 32.
++inline uint16x8_t clamp_u16(int32x4_t lo, int32x4_t hi)
++{
++  // sqxtun : saturation dans [0, 65535]
++  return vcombine_u16(vqmovun_s32(lo), vqmovun_s32(hi));
++}
++
++// Vrai si les paramètres sont dans le domaine où les noyaux NEON sont exacts.
++inline bool wp_params_ok(int w, int log2WD)
++{
++  return w >= INT16_MIN && w <= INT16_MAX && log2WD >= 1 && log2WD <= 30;
++}
++
++// Uni-prédiction pondérée : Clip1(((in * w + 2^(log2WD-1)) >> log2WD) + o)
++void put_weighted_pred_8_neon(uint8_t* dst, ptrdiff_t dst_stride,
++                              const int16_t* src, ptrdiff_t src_stride,
++                              int width, int height, int w, int o, int log2WD)
++{
++  if (!wp_params_ok(w, log2WD)) {
++    put_weighted_pred_8_fallback(dst, dst_stride, src, src_stride, width, height, w, o, log2WD);
++    return;
++  }
++
++  const int16_t w16 = static_cast<int16_t>(w);
++  const int32x4_t rnd = vdupq_n_s32(1 << (log2WD - 1));
++  const int32x4_t ns  = vdupq_n_s32(-log2WD);
++  const int32x4_t off = vdupq_n_s32(o);
++
++  for (int y = 0; y < height; y++) {
++    const int16_t* s = src + y * src_stride;
++    uint8_t* d = dst + y * dst_stride;
++
++    for_each_chunk(width,
++      [&](int x) {
++        const int16x8_t v = vld1q_s16(s + x);
++        const int32x4_t lo = vaddq_s32(vshlq_s32(vmlal_n_s16(rnd, vget_low_s16(v), w16), ns), off);
++        const int32x4_t hi = vaddq_s32(vshlq_s32(vmlal_high_n_s16(rnd, v, w16), ns), off);
++        vst1_u8(d + x, vqmovn_u16(clamp_u16(lo, hi)));   // uqxtn : [0, 255]
++      },
++      [&](int x) {
++        const int32x4_t lo = vaddq_s32(vshlq_s32(vmlal_n_s16(rnd, vld1_s16(s + x), w16), ns), off);
++        store4_u8(d + x, vqmovn_u16(clamp_u16(lo, lo)));
++      },
++      [&](int x) {
++        d[x] = static_cast<uint8_t>(Clip1_8bit(((s[x] * w + (1 << (log2WD - 1))) >> log2WD) + o));
++      });
++  }
++}
++
++// Bi-prédiction pondérée : Clip1((a*w1 + b*w2 + ((o1+o2+1) << log2WD)) >> (log2WD+1))
++void put_weighted_bipred_8_neon(uint8_t* dst, ptrdiff_t dst_stride,
++                                const int16_t* src1, const int16_t* src2, ptrdiff_t src_stride,
++                                int width, int height,
++                                int w1, int o1, int w2, int o2, int log2WD)
++{
++  if (!wp_params_ok(w1, log2WD) || !wp_params_ok(w2, log2WD)) {
++    put_weighted_bipred_8_fallback(dst, dst_stride, src1, src2, src_stride,
++                                   width, height, w1, o1, w2, o2, log2WD);
++    return;
++  }
++
++  // Même calcul de l'arrondi que la référence (décalage sur non signé).
++  const int rnd_s = static_cast<int>(static_cast<unsigned int>(o1 + o2 + 1) << log2WD);
++  const int16_t w1_16 = static_cast<int16_t>(w1);
++  const int16_t w2_16 = static_cast<int16_t>(w2);
++  const int32x4_t rnd = vdupq_n_s32(rnd_s);
++  const int32x4_t ns  = vdupq_n_s32(-(log2WD + 1));
++
++  for (int y = 0; y < height; y++) {
++    const int16_t* a = src1 + y * src_stride;
++    const int16_t* b = src2 + y * src_stride;
++    uint8_t* d = dst + y * dst_stride;
++
++    for_each_chunk(width,
++      [&](int x) {
++        const int16x8_t va = vld1q_s16(a + x);
++        const int16x8_t vb = vld1q_s16(b + x);
++        int32x4_t lo = vmlal_n_s16(vmlal_n_s16(rnd, vget_low_s16(va), w1_16), vget_low_s16(vb), w2_16);
++        int32x4_t hi = vmlal_high_n_s16(vmlal_high_n_s16(rnd, va, w1_16), vb, w2_16);
++        vst1_u8(d + x, vqmovn_u16(clamp_u16(vshlq_s32(lo, ns), vshlq_s32(hi, ns))));
++      },
++      [&](int x) {
++        int32x4_t lo = vmlal_n_s16(vmlal_n_s16(rnd, vld1_s16(a + x), w1_16), vld1_s16(b + x), w2_16);
++        lo = vshlq_s32(lo, ns);
++        store4_u8(d + x, vqmovn_u16(clamp_u16(lo, lo)));
++      },
++      [&](int x) {
++        d[x] = static_cast<uint8_t>(Clip1_8bit((a[x] * w1 + b[x] * w2 + rnd_s) >> (log2WD + 1)));
++      });
++  }
++}
++
++
++// ========================================================================
++// Prédiction pondérée, sortie 9..12 bits (intermédiaires int16)
++// ========================================================================
++
++// Uni-prédiction par défaut : Clip((in + offset1) >> shift1), shift1 = Max(2, 14-BitDepth).
++// srshl par -shift1 réalise l'arrondi (in + 2^(shift1-1)) >> shift1 en précision
++// interne étendue (pas de débordement int16).
++void put_unweighted_pred_16_neon(uint16_t* dst, ptrdiff_t dst_stride,
++                                 const int16_t* src, ptrdiff_t src_stride,
++                                 int w, int h, int bit_depth)
++{
++  // Les intermédiaires int16 n'existent que jusqu'à MC_MAX_BIT_DEPTH_INT16 ;
++  // au-delà (ou appel inattendu), on délègue à la référence scalaire.
++  // Cela garantit aussi que la valeur max (2^BitDepth - 1) tient dans int16.
++  if (bit_depth < 9 || bit_depth > MC_MAX_BIT_DEPTH_INT16) {
++    put_unweighted_pred_16_fallback<int16_t>(dst, dst_stride, src, src_stride, w, h, bit_depth);
++    return;
++  }
++
++  const int shift1 = std::max(2, 14 - bit_depth);
++  const int offset1 = 1 << (shift1 - 1);
++  const int16x8_t ns   = vdupq_n_s16(static_cast<int16_t>(-shift1));
++  const int16x8_t zero = vdupq_n_s16(0);
++  const int16x8_t maxv = vdupq_n_s16(static_cast<int16_t>((1 << bit_depth) - 1));
++
++  for (int y = 0; y < h; y++) {
++    const int16_t* s = src + y * src_stride;
++    uint16_t* d = dst + y * dst_stride;
++
++    for_each_chunk(w,
++      [&](int x) {
++        const int16x8_t r = vminq_s16(vmaxq_s16(vrshlq_s16(vld1q_s16(s + x), ns), zero), maxv);
++        vst1q_u16(d + x, vreinterpretq_u16_s16(r));
++      },
++      [&](int x) {
++        const int16x4_t r = vmin_s16(vmax_s16(vrshl_s16(vld1_s16(s + x), vget_low_s16(ns)),
++                                              vget_low_s16(zero)), vget_low_s16(maxv));
++        vst1_u16(d + x, vreinterpret_u16_s16(r));
++      },
++      [&](int x) {
++        d[x] = static_cast<uint16_t>(Clip_BitDepth((s[x] + offset1) >> shift1, bit_depth));
++      });
++  }
++}
++
++// Bi-prédiction par défaut : Clip((a + b + offset2) >> shift2), shift2 = Max(3, 15-BitDepth).
++// Même argument de saturation que la version 8 bits : pour BitDepth <= 12,
++// (32767 + 2^(shift2-1)) >> shift2 >= 2^BitDepth, donc une somme saturée
++// donne toujours la valeur max après écrêtage, et une somme négative 0.
++void put_weighted_pred_avg_16_neon(uint16_t* dst, ptrdiff_t dst_stride,
++                                   const int16_t* src1, const int16_t* src2,
++                                   ptrdiff_t src_stride, int w, int h, int bit_depth)
++{
++  if (bit_depth < 9 || bit_depth > MC_MAX_BIT_DEPTH_INT16) {
++    put_weighted_pred_avg_16_fallback<int16_t>(dst, dst_stride, src1, src2, src_stride,
++                                               w, h, bit_depth);
++    return;
++  }
++
++  const int shift2 = std::max(3, 15 - bit_depth);
++  const int offset2 = 1 << (shift2 - 1);
++  const int16x8_t ns   = vdupq_n_s16(static_cast<int16_t>(-shift2));
++  const int16x8_t zero = vdupq_n_s16(0);
++  const int16x8_t maxv = vdupq_n_s16(static_cast<int16_t>((1 << bit_depth) - 1));
++
++  for (int y = 0; y < h; y++) {
++    const int16_t* a = src1 + y * src_stride;
++    const int16_t* b = src2 + y * src_stride;
++    uint16_t* d = dst + y * dst_stride;
++
++    for_each_chunk(w,
++      [&](int x) {
++        const int16x8_t s = vqaddq_s16(vld1q_s16(a + x), vld1q_s16(b + x));
++        const int16x8_t r = vminq_s16(vmaxq_s16(vrshlq_s16(s, ns), zero), maxv);
++        vst1q_u16(d + x, vreinterpretq_u16_s16(r));
++      },
++      [&](int x) {
++        const int16x4_t s = vqadd_s16(vld1_s16(a + x), vld1_s16(b + x));
++        const int16x4_t r = vmin_s16(vmax_s16(vrshl_s16(s, vget_low_s16(ns)), vget_low_s16(zero)),
++                                     vget_low_s16(maxv));
++        vst1_u16(d + x, vreinterpret_u16_s16(r));
++      },
++      [&](int x) {
++        d[x] = static_cast<uint16_t>(Clip_BitDepth((a[x] + b[x] + offset2) >> shift2, bit_depth));
++      });
++  }
++}
++
++void put_weighted_pred_16_neon(uint16_t* dst, ptrdiff_t dst_stride,
++                               const int16_t* src, ptrdiff_t src_stride,
++                               int width, int height, int w, int o, int log2WD, int bit_depth)
++{
++  if (!wp_params_ok(w, log2WD) || bit_depth < 9 || bit_depth > 16) {
++    put_weighted_pred_16_fallback<int16_t>(dst, dst_stride, src, src_stride,
++                                           width, height, w, o, log2WD, bit_depth);
++    return;
++  }
++
++  const int16_t w16 = static_cast<int16_t>(w);
++  const int32x4_t rnd = vdupq_n_s32(1 << (log2WD - 1));
++  const int32x4_t ns  = vdupq_n_s32(-log2WD);
++  const int32x4_t off = vdupq_n_s32(o);
++  const uint16x8_t maxv = vdupq_n_u16(static_cast<uint16_t>((1u << bit_depth) - 1));
++
++  for (int y = 0; y < height; y++) {
++    const int16_t* s = src + y * src_stride;
++    uint16_t* d = dst + y * dst_stride;
++
++    for_each_chunk(width,
++      [&](int x) {
++        const int16x8_t v = vld1q_s16(s + x);
++        const int32x4_t lo = vaddq_s32(vshlq_s32(vmlal_n_s16(rnd, vget_low_s16(v), w16), ns), off);
++        const int32x4_t hi = vaddq_s32(vshlq_s32(vmlal_high_n_s16(rnd, v, w16), ns), off);
++        vst1q_u16(d + x, vminq_u16(clamp_u16(lo, hi), maxv));
++      },
++      [&](int x) {
++        const int32x4_t lo = vaddq_s32(vshlq_s32(vmlal_n_s16(rnd, vld1_s16(s + x), w16), ns), off);
++        vst1_u16(d + x, vmin_u16(vqmovun_s32(lo), vget_low_u16(maxv)));
++      },
++      [&](int x) {
++        d[x] = static_cast<uint16_t>(Clip_BitDepth(((s[x] * w + (1 << (log2WD - 1))) >> log2WD) + o,
++                                                   bit_depth));
++      });
++  }
++}
++
++void put_weighted_bipred_16_neon(uint16_t* dst, ptrdiff_t dst_stride,
++                                 const int16_t* src1, const int16_t* src2, ptrdiff_t src_stride,
++                                 int width, int height,
++                                 int w1, int o1, int w2, int o2, int log2WD, int bit_depth)
++{
++  if (!wp_params_ok(w1, log2WD) || !wp_params_ok(w2, log2WD) || bit_depth < 9 || bit_depth > 16) {
++    put_weighted_bipred_16_fallback<int16_t>(dst, dst_stride, src1, src2, src_stride,
++                                             width, height, w1, o1, w2, o2, log2WD, bit_depth);
++    return;
++  }
++
++  const int rnd_s = static_cast<int>(static_cast<unsigned int>(o1 + o2 + 1) << log2WD);
++  const int16_t w1_16 = static_cast<int16_t>(w1);
++  const int16_t w2_16 = static_cast<int16_t>(w2);
++  const int32x4_t rnd = vdupq_n_s32(rnd_s);
++  const int32x4_t ns  = vdupq_n_s32(-(log2WD + 1));
++  const uint16x8_t maxv = vdupq_n_u16(static_cast<uint16_t>((1u << bit_depth) - 1));
++
++  for (int y = 0; y < height; y++) {
++    const int16_t* a = src1 + y * src_stride;
++    const int16_t* b = src2 + y * src_stride;
++    uint16_t* d = dst + y * dst_stride;
++
++    for_each_chunk(width,
++      [&](int x) {
++        const int16x8_t va = vld1q_s16(a + x);
++        const int16x8_t vb = vld1q_s16(b + x);
++        const int32x4_t lo = vmlal_n_s16(vmlal_n_s16(rnd, vget_low_s16(va), w1_16), vget_low_s16(vb), w2_16);
++        const int32x4_t hi = vmlal_high_n_s16(vmlal_high_n_s16(rnd, va, w1_16), vb, w2_16);
++        vst1q_u16(d + x, vminq_u16(clamp_u16(vshlq_s32(lo, ns), vshlq_s32(hi, ns)), maxv));
++      },
++      [&](int x) {
++        const int32x4_t lo = vmlal_n_s16(vmlal_n_s16(rnd, vld1_s16(a + x), w1_16), vld1_s16(b + x), w2_16);
++        vst1_u16(d + x, vmin_u16(vqmovun_s32(vshlq_s32(lo, ns)), vget_low_u16(maxv)));
++      },
++      [&](int x) {
++        d[x] = static_cast<uint16_t>(Clip_BitDepth((a[x] * w1 + b[x] * w2 + rnd_s) >> (log2WD + 1),
++                                                   bit_depth));
++      });
++  }
++}
++
++}  // namespace
++
++
++// ========================================================================
++// Enregistrement dans la table d'accélération
++// ========================================================================
++
++void init_acceleration_functions_neon64_motion(struct acceleration_functions* accel)
++{
++  // --- prédiction pondérée ---
++  accel->put_weighted_pred_avg_8  = put_weighted_pred_avg_8_neon;
++  accel->put_unweighted_pred_8    = put_unweighted_pred_8_neon;
++  accel->put_weighted_pred_8      = put_weighted_pred_8_neon;
++  accel->put_weighted_bipred_8    = put_weighted_bipred_8_neon;
++
++  accel->put_weighted_pred_avg_16 = put_weighted_pred_avg_16_neon;
++  accel->put_unweighted_pred_16   = put_unweighted_pred_16_neon;
++  accel->put_weighted_pred_16     = put_weighted_pred_16_neon;
++  accel->put_weighted_bipred_16   = put_weighted_bipred_16_neon;
++
++  // --- chroma ---
++  accel->put_hevc_epel_8    = put_epel_copy_8_neon;
++  accel->put_hevc_epel_h_8  = put_epel_hv_8_neon;
++  accel->put_hevc_epel_v_8  = put_epel_hv_8_neon;
++  accel->put_hevc_epel_hv_8 = put_epel_hv_8_neon;
++
++  accel->put_hevc_epel_16    = put_epel_copy_16_neon;
++  accel->put_hevc_epel_h_16  = put_epel_hv_16_neon;
++  accel->put_hevc_epel_v_16  = put_epel_hv_16_neon;
++  accel->put_hevc_epel_hv_16 = put_epel_hv_16_neon;
++
++  // --- luma ---
++#define DE265_SET_QPEL(x, y)                                         \
++  accel->put_hevc_qpel_8 [x][y] = put_qpel_8_neon <x, y>;            \
++  accel->put_hevc_qpel_16[x][y] = put_qpel_16_neon<x, y>;
++
++  DE265_SET_QPEL(0,0) DE265_SET_QPEL(0,1) DE265_SET_QPEL(0,2) DE265_SET_QPEL(0,3)
++  DE265_SET_QPEL(1,0) DE265_SET_QPEL(1,1) DE265_SET_QPEL(1,2) DE265_SET_QPEL(1,3)
++  DE265_SET_QPEL(2,0) DE265_SET_QPEL(2,1) DE265_SET_QPEL(2,2) DE265_SET_QPEL(2,3)
++  DE265_SET_QPEL(3,0) DE265_SET_QPEL(3,1) DE265_SET_QPEL(3,2) DE265_SET_QPEL(3,3)
++
++#undef DE265_SET_QPEL
++
++  // Les variantes _16_32 (BitDepth > 12) restent sur l'implémentation scalaire.
++}
+diff --git a/libde265/arm64/neon-motion.h b/libde265/arm64/neon-motion.h
+new file mode 100644
+index 0000000..7cb9b5e
+--- /dev/null
++++ b/libde265/arm64/neon-motion.h
+@@ -0,0 +1,39 @@
++/*
++ * H.265 video codec.
++ * Copyright (c) 2013-2014 struktur AG, Dirk Farin <farin@struktur.de>
++ *
++ * This file is part of libde265.
++ *
++ * libde265 is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Lesser General Public License as
++ * published by the Free Software Foundation, either version 3 of
++ * the License, or (at your option) any later version.
++ *
++ * libde265 is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with libde265.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef LIBDE265_ARM64_NEON_MOTION_H
++#define LIBDE265_ARM64_NEON_MOTION_H
++
++#include "acceleration.h"
++
++// Noyaux NEON AArch64 de la compensation de mouvement (spec. 8.5.3.3) :
++//  - interpolation luma 8 taps (qpel) et chroma 4 taps (epel), 8 à 12 bits ;
++//  - copies plein-pixel ;
++//  - prédiction pondérée / moyenne bi-prédictive (8.5.3.3.4), 8 à 12 bits.
++//
++// Les variantes BitDepth > 12 (intermédiaires int32_t) restent scalaires :
++// profils très rares, non critiques pour les performances.
++//
++// Toutes les fonctions sont bit-exactes vis-à-vis de fallback-motion.cc
++// (vérifié par dev-tools/test-motion.cc) et ne lisent jamais en dehors de la
++// zone source lue par l'implémentation scalaire.
++void init_acceleration_functions_neon64_motion(struct acceleration_functions* accel);
++
++#endif
+diff --git a/libde265/decctx.cc b/libde265/decctx.cc
+index 424b59c..32432ea 100644
+--- a/libde265/decctx.cc
++++ b/libde265/decctx.cc
+@@ -42,6 +42,10 @@
+ #include "x86/sse.h"
+ #endif
+ 
++#ifdef HAVE_ARM64
++#include "arm64/arm64.h"
++#endif
++
+ #ifdef HAVE_ARM32
+ #include "arm32/arm.h"
+ #endif
+@@ -280,6 +284,14 @@ void base_context::set_acceleration_functions(enum de265_acceleration l)
+     init_acceleration_functions_arm(&acceleration);
+   }
+ #endif
++#ifdef HAVE_ARM64
++  // AArch64 : NEON est toujours présent (détection défensive dans arm64.cc).
++  // Même niveau que l'ARM 32 bits : de265_acceleration_SCALAR (dec265 -0)
++  // permet toujours de forcer le code scalaire de référence.
++  if (l>=de265_acceleration_ARM) {
++    init_acceleration_functions_arm64(&acceleration);
++  }
++#endif
+ }
+ 
+ 
+diff --git a/libde265/sei.cc b/libde265/sei.cc
+index 30ebbce..a4c9f03 100644
+--- a/libde265/sei.cc
++++ b/libde265/sei.cc
+@@ -34,7 +34,7 @@ static de265_error read_sei_decoded_picture_hash(bitreader* reader, sei_message*
+ {
+   sei_decoded_picture_hash* seihash = &sei->data.decoded_picture_hash;
+ 
+-  seihash->hash_type = (enum sei_decoded_picture_hash_type)reader->get_bits(8);
++  seihash->hash_type = static_cast<uint8_t>(reader->get_bits(8));
+ 
+   if (sps==nullptr) {
+     return DE265_WARNING_SPS_MISSING_CANNOT_DECODE_SEI;
+@@ -54,6 +54,11 @@ static de265_error read_sei_decoded_picture_hash(bitreader* reader, sei_message*
+     case sei_decoded_picture_hash_type_checksum:
+       seihash->checksum[i]  = reader->get_bits(32);
+       break;
++
++    default:
++      // Type réservé : format de la charge utile inconnu, on n'en lit pas plus.
++      // process_sei_decoded_picture_hash() ignorera ce message.
++      return DE265_OK;
+     }
+   }
+ 
+@@ -71,6 +76,14 @@ static void dump_sei_decoded_picture_hash(const sei_message* sei,
+   case sei_decoded_picture_hash_type_MD5: loginfo(LogSEI,"MD5\n"); break;
+   case sei_decoded_picture_hash_type_CRC: loginfo(LogSEI,"CRC\n"); break;
+   case sei_decoded_picture_hash_type_checksum: loginfo(LogSEI,"checksum\n"); break;
++  default:
++    loginfo(LogSEI,"reserved (%d), ignored\n", seihash->hash_type);
++    return;
++  }
++
++  // Garde défensive : dump_sei() peut être appelée avant toute SPS valide.
++  if (sps == nullptr) {
++    return;
+   }
+ 
+   int nHashes = sps->chroma_format_idc==0 ? 1 : 3;
+@@ -354,6 +367,10 @@ static de265_error process_sei_decoded_picture_hash(const sei_message* sei, de26
+         }
+       }
+       break;
++
++    default:
++      // Type de hash réservé : la norme impose de l'ignorer (pas de vérification).
++      return DE265_OK;
+     }
+   }
+ 
+diff --git a/libde265/sei.h b/libde265/sei.h
+index a25820d..0956de5 100644
+--- a/libde265/sei.h
++++ b/libde265/sei.h
+@@ -62,7 +62,13 @@ enum sei_decoded_picture_hash_type {
+ 
+ 
+ typedef struct {
+-  enum sei_decoded_picture_hash_type hash_type;
++  // Valeur brute lue dans le flux (u(8)). Les valeurs 3..255 sont réservées
++  // (H.265, annexe D, sémantique du SEI decoded picture hash) et doivent être
++  // ignorées par le décodeur. On ne stocke
++  // donc PAS directement un enum sei_decoded_picture_hash_type : y placer une
++  // valeur hors de sa plage est un comportement indéfini en C++ (détecté par
++  // UBSan lors du fuzzing). Comparer avec les constantes de l'enum.
++  uint8_t hash_type;
+   uint8_t md5[3][16];
+   uint16_t crc[3];
+   uint32_t checksum[3];
+diff --git a/scripts/build-deb.sh b/scripts/build-deb.sh
+new file mode 100755
+index 0000000..707a2bb
+--- /dev/null
++++ b/scripts/build-deb.sh
+@@ -0,0 +1,493 @@
++#!/usr/bin/env bash
++#
++# build-deb.sh — compile, teste et empaquette libde265 en paquets .deb
++#
++# Cible principale : Orange Pi 6 Plus (SoC CIX CD8180, Cortex-A720/A520,
++# ARMv9.2-A), Ubuntu 26.04 LTS aarch64. Fonctionne aussi sur toute
++# distribution Debian/Ubuntu (amd64, arm64, armhf), en natif ou en croisé.
++#
++# Paquets produits (mêmes noms que les paquets officiels Debian/Ubuntu, pour
++# remplacer proprement la version de la distribution sans casser les paquets
++# qui en dépendent : libheif, gstreamer1.0-libde265, ...) :
++#   libde265-0         bibliothèque partagée (libde265.so.0)
++#   libde265-dev       en-têtes, lien .so, pkg-config, fichiers CMake
++#   libde265-examples  outil en ligne de commande dec265
++#
++# Utilisation rapide (sur la carte) :
++#   sudo apt install build-essential cmake dpkg-dev pkg-config
++#   ./scripts/build-deb.sh
++#   sudo apt install ./dist/libde265-0_*.deb ./dist/libde265-dev_*.deb ./dist/libde265-examples_*.deb
++#
++# Compilation croisée depuis un PC x86_64 :
++#   sudo apt install g++-aarch64-linux-gnu qemu-user   # qemu : pour lancer les tests
++#   ./scripts/build-deb.sh --arch arm64
++#
++# Toutes les options : ./scripts/build-deb.sh --help
++
++set -Eeuo pipefail
++umask 022                       # droits corrects dans les paquets (0644 / 0755)
++export LC_ALL=C                 # sorties d'outils stables (parsing)
++
++# --------------------------------------------------------------------------
++# Valeurs par défaut
++# --------------------------------------------------------------------------
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++SRC_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
++
++ARCH=""                         # architecture Debian cible (défaut : native)
++TUNE="auto"                     # -mtune AArch64 ; auto = cortex-a720 si supporté
++CPU=""                          # -mcpu AArch64 (non portable, déconseillé pour un .deb)
++REVISION="0trak1"               # révision Debian ajoutée à la version amont
++MAINTAINER="${DEBFULLNAME:-libde265 local build} <${DEBEMAIL:-root@localhost}>"
++OUT_DIR="${SRC_DIR}/dist"
++WITH_SDL=0
++RUN_TESTS=1
++JOBS="$(nproc 2>/dev/null || echo 2)"
++KEEP_BUILD=0
++
++# --------------------------------------------------------------------------
++# Fonctions utilitaires
++# --------------------------------------------------------------------------
++
++log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
++warn() { printf '\033[1;33mATTENTION:\033[0m %s\n' "$*" >&2; }
++die()  { printf '\033[1;31mERREUR:\033[0m %s\n' "$*" >&2; exit 1; }
++
++usage() {
++  cat <<EOF
++Usage : $(basename "$0") [options]
++
++  --arch ARCH          Architecture Debian cible (arm64, armhf, amd64...).
++                       Défaut : architecture de la machine (dpkg --print-architecture).
++  --tune CŒUR          AArch64 : valeur de -mtune (ordonnancement seulement,
++                       binaire portable). 'auto' (défaut) = cortex-a720 si le
++                       compilateur le connaît ; 'none' pour désactiver.
++  --cpu CŒUR           AArch64 : valeur de -mcpu (ex. native). Peut utiliser des
++                       instructions propres au processeur : le paquet risque de
++                       planter (SIGILL) sur une autre carte. Déconseillé.
++  --revision REV       Révision Debian (défaut : ${REVISION}).
++  --maintainer "N <m>" Champ Maintainer (défaut : \$DEBFULLNAME <\$DEBEMAIL>).
++  --output DIR         Dossier de sortie des .deb (défaut : ./dist).
++  --with-sdl           Compiler dec265 avec l'affichage SDL2 (ajoute une dépendance).
++  --skip-tests         Ne pas exécuter les tests (déconseillé).
++  --jobs N             Compilation parallèle (défaut : ${JOBS}).
++  --keep-build         Conserver les dossiers de compilation temporaires.
++  -h, --help           Afficher cette aide.
++EOF
++}
++
++need_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "l'option $1 attend une valeur"; }
++
++# Valide une valeur destinée à une option du compilateur ou à un champ de
++# contrôle Debian : on refuse tout caractère qui pourrait être interprété.
++check_token() {
++  local name="$1" value="$2" re="$3"
++  [[ "${value}" =~ ${re} ]] || die "valeur invalide pour ${name} : '${value}'"
++}
++
++# --------------------------------------------------------------------------
++# Analyse des arguments
++# --------------------------------------------------------------------------
++
++while [[ $# -gt 0 ]]; do
++  case "$1" in
++    --arch)        need_value "$@"; ARCH="$2"; shift 2 ;;
++    --tune)        need_value "$@"; TUNE="$2"; shift 2 ;;
++    --cpu)         need_value "$@"; CPU="$2"; shift 2 ;;
++    --revision)    need_value "$@"; REVISION="$2"; shift 2 ;;
++    --maintainer)  need_value "$@"; MAINTAINER="$2"; shift 2 ;;
++    --output)      need_value "$@"; OUT_DIR="$2"; shift 2 ;;
++    --with-sdl)    WITH_SDL=1; shift ;;
++    --skip-tests)  RUN_TESTS=0; shift ;;
++    --jobs)        need_value "$@"; JOBS="$2"; shift 2 ;;
++    --keep-build)  KEEP_BUILD=1; shift ;;
++    -h|--help)     usage; exit 0 ;;
++    *)             usage >&2; die "option inconnue : $1" ;;
++  esac
++done
++
++check_token "--tune"     "${TUNE}"     '^[a-z0-9.+_-]+$'
++[[ -z "${CPU}" ]] || check_token "--cpu" "${CPU}" '^[a-z0-9.+_-]+$'
++check_token "--revision" "${REVISION}" '^[A-Za-z0-9.+~]+$'
++check_token "--jobs"     "${JOBS}"     '^[1-9][0-9]*$'
++[[ "${MAINTAINER}" != *$'\n'* ]] || die "--maintainer ne doit pas contenir de retour à la ligne"
++
++[[ ${EUID} -ne 0 ]] || warn "inutile de lancer ce script en root (seul 'apt install' en a besoin)"
++
++# --------------------------------------------------------------------------
++# Prérequis et architecture
++# --------------------------------------------------------------------------
++
++for tool in cmake dpkg-deb dpkg-architecture dpkg-buildflags; do
++  command -v "${tool}" >/dev/null 2>&1 || die "outil manquant : ${tool} (sudo apt install cmake dpkg-dev)"
++done
++
++BUILD_ARCH="$(dpkg --print-architecture)"
++ARCH="${ARCH:-${BUILD_ARCH}}"
++check_token "--arch" "${ARCH}" '^[a-z0-9]+$'
++
++MULTIARCH="$(dpkg-architecture -a "${ARCH}" -q DEB_HOST_MULTIARCH 2>/dev/null)" \
++  || die "architecture Debian inconnue : ${ARCH}"
++GNU_TYPE="$(dpkg-architecture -a "${ARCH}" -q DEB_HOST_GNU_TYPE 2>/dev/null)"
++GNU_CPU="$(dpkg-architecture -a "${ARCH}" -q DEB_HOST_GNU_CPU 2>/dev/null)"
++
++CROSS=0
++[[ "${ARCH}" == "${BUILD_ARCH}" ]] || CROSS=1
++
++if [[ ${CROSS} -eq 1 ]]; then
++  CC="${GNU_TYPE}-gcc"; CXX="${GNU_TYPE}-g++"; STRIP="${GNU_TYPE}-strip"
++  command -v "${CXX}" >/dev/null 2>&1 || die "compilateur croisé absent : ${CXX} (sudo apt install g++-${GNU_TYPE})"
++else
++  CC="${CC:-gcc}"; CXX="${CXX:-g++}"; STRIP="strip"
++  command -v "${CXX}" >/dev/null 2>&1 || die "compilateur C++ absent (sudo apt install build-essential)"
++fi
++
++# Exécution des binaires de test : natif, ou via qemu-user en croisé.
++RUNNER=()
++if [[ ${CROSS} -eq 1 && ${RUN_TESTS} -eq 1 ]]; then
++  if command -v "qemu-${GNU_CPU}" >/dev/null 2>&1; then
++    RUNNER=("qemu-${GNU_CPU}" -L "/usr/${GNU_TYPE}")
++  else
++    warn "qemu-${GNU_CPU} introuvable : les tests ne peuvent pas être exécutés en croisé (sudo apt install qemu-user)"
++    RUN_TESTS=0
++  fi
++fi
++
++# --------------------------------------------------------------------------
++# Drapeaux de compilation
++# --------------------------------------------------------------------------
++#
++# On reprend les drapeaux officiels de la distribution (dpkg-buildflags) avec
++# tout le durcissement activé : -fstack-protector-strong, -fstack-clash-
++# protection, _FORTIFY_SOURCE, RELRO + BIND_NOW, et sur arm64
++# -mbranch-protection=standard (PAC + BTI, pris en charge par les cœurs
++# ARMv9 du CD8180). CMAKE_BUILD_TYPE=Release ajoute ensuite -O3 -DNDEBUG.
++
++export DEB_BUILD_MAINT_OPTIONS="hardening=+all"
++export DEB_HOST_ARCH="${ARCH}"
++CPPFLAGS_D="$(dpkg-buildflags --get CPPFLAGS)"
++CFLAGS_D="$(dpkg-buildflags --get CFLAGS) ${CPPFLAGS_D}"
++CXXFLAGS_D="$(dpkg-buildflags --get CXXFLAGS) ${CPPFLAGS_D}"
++LDFLAGS_D="$(dpkg-buildflags --get LDFLAGS)"
++
++ARCH_CMAKE_ARGS=()
++if [[ "${ARCH}" == "arm64" ]]; then
++  [[ "${TUNE}" == "auto" ]] && TUNE="cortex-a720"
++  [[ "${TUNE}" == "none" ]] || ARCH_CMAKE_ARGS+=("-DDE265_ARM64_TUNE=${TUNE}")
++  if [[ -n "${CPU}" ]]; then
++    warn "--cpu ${CPU} : le paquet ne sera garanti que sur ce type de processeur"
++    ARCH_CMAKE_ARGS+=("-DDE265_ARM64_CPU=${CPU}")
++  fi
++elif [[ -n "${CPU}" || ( "${TUNE}" != "auto" && "${TUNE}" != "none" ) ]]; then
++  warn "--tune/--cpu ne concernent que arm64 : ignorés pour ${ARCH}"
++fi
++
++COMMON_CMAKE_ARGS=(
++  -DCMAKE_BUILD_TYPE=Release
++  -DCMAKE_INSTALL_PREFIX=/usr
++  -DCMAKE_INSTALL_LIBDIR="lib/${MULTIARCH}"
++  -DCMAKE_C_COMPILER="${CC}"
++  -DCMAKE_CXX_COMPILER="${CXX}"
++  -DCMAKE_C_FLAGS="${CFLAGS_D}"
++  -DCMAKE_CXX_FLAGS="${CXXFLAGS_D}"
++  -DCMAKE_EXE_LINKER_FLAGS="${LDFLAGS_D}"
++  -DCMAKE_SHARED_LINKER_FLAGS="${LDFLAGS_D}"
++  -DENABLE_SDL="$([[ ${WITH_SDL} -eq 1 ]] && echo ON || echo OFF)"
++  -DENABLE_ENCODER=OFF
++  "${ARCH_CMAKE_ARGS[@]}"
++)
++
++if [[ ${CROSS} -eq 1 ]]; then
++  COMMON_CMAKE_ARGS+=(
++    -DCMAKE_SYSTEM_NAME=Linux
++    -DCMAKE_SYSTEM_PROCESSOR="${GNU_CPU}"
++    -DCMAKE_FIND_ROOT_PATH="/usr/${GNU_TYPE}"
++    -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER
++    -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY
++    -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
++  )
++fi
++
++# --------------------------------------------------------------------------
++# Dossiers de travail (temporaires, nettoyés à la sortie)
++# --------------------------------------------------------------------------
++
++WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/libde265-deb.XXXXXXXX")"
++cleanup() {
++  if [[ ${KEEP_BUILD} -eq 1 ]]; then
++    log "dossiers de compilation conservés dans ${WORK_DIR}"
++  else
++    rm -rf -- "${WORK_DIR}"
++  fi
++}
++trap cleanup EXIT
++trap 'die "échec à la ligne ${LINENO} : ${BASH_COMMAND}"' ERR
++
++BUILD_PKG="${WORK_DIR}/build-pkg"     # compilation empaquetée (symboles masqués)
++BUILD_TEST="${WORK_DIR}/build-test"   # compilation de test (outils internes)
++STAGE="${WORK_DIR}/stage"             # installation DESTDIR complète
++PKGROOT="${WORK_DIR}/pkgroot"         # arborescences des paquets
++
++log "source : ${SRC_DIR}"
++log "cible  : ${ARCH} (${MULTIARCH})$([[ ${CROSS} -eq 1 ]] && echo ', compilation croisée')"
++
++# --------------------------------------------------------------------------
++# 1. Compilation de la version empaquetée
++# --------------------------------------------------------------------------
++
++log "configuration (version empaquetée)"
++cmake -S "${SRC_DIR}" -B "${BUILD_PKG}" "${COMMON_CMAKE_ARGS[@]}" >"${WORK_DIR}/cmake-pkg.log" \
++  || { cat "${WORK_DIR}/cmake-pkg.log" >&2; die "échec de la configuration CMake"; }
++grep -E "AArch64|SIMD|visibility" "${WORK_DIR}/cmake-pkg.log" || true
++
++log "compilation (${JOBS} tâches)"
++cmake --build "${BUILD_PKG}" --parallel "${JOBS}"
++
++UPSTREAM_VERSION="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "${BUILD_PKG}/CMakeCache.txt")"
++[[ "${UPSTREAM_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version amont illisible : '${UPSTREAM_VERSION}'"
++DEB_VERSION="${UPSTREAM_VERSION}-${REVISION}"
++log "version du paquet : ${DEB_VERSION}"
++
++# --------------------------------------------------------------------------
++# 2. Tests (avant tout empaquetage : un échec arrête le script)
++# --------------------------------------------------------------------------
++
++if [[ ${RUN_TESTS} -eq 1 ]]; then
++  # a) Tests unitaires : ils utilisent des symboles internes, d'où une seconde
++  #    compilation avec les mêmes drapeaux mais tous les symboles exportés.
++  log "compilation des tests unitaires"
++  cmake -S "${SRC_DIR}" -B "${BUILD_TEST}" "${COMMON_CMAKE_ARGS[@]}" \
++        -DENABLE_INTERNAL_DEVELOPMENT_TOOLS=ON >"${WORK_DIR}/cmake-test.log" \
++    || { cat "${WORK_DIR}/cmake-test.log" >&2; die "échec de la configuration des tests"; }
++  cmake --build "${BUILD_TEST}" --parallel "${JOBS}" --target tests
++
++  log "tests unitaires (dont 'motion' : NEON contre référence scalaire)"
++  LD_LIBRARY_PATH="${BUILD_TEST}/libde265" "${RUNNER[@]}" "${BUILD_TEST}/dev-tools/tests" \
++    || die "les tests unitaires ont échoué"
++
++  # b) Décodage réel avec la bibliothèque qui sera empaquetée, vérification du
++  #    hash MD5 inscrit dans le flux (SEI), en mono puis multi-thread.
++  log "décodage de testdata/girlshy.h265 avec vérification du hash SEI"
++  for threads in 0 4; do
++    LD_LIBRARY_PATH="${BUILD_PKG}/libde265" \
++      "${RUNNER[@]}" "${BUILD_PKG}/dec265/dec265" -q -c -t "${threads}" "${SRC_DIR}/testdata/girlshy.h265" \
++      || die "décodage de référence en échec (threads=${threads})"
++  done
++else
++  warn "tests désactivés"
++fi
++
++# --------------------------------------------------------------------------
++# 3. Installation dans un dossier temporaire et répartition en paquets
++# --------------------------------------------------------------------------
++
++log "installation dans le dossier temporaire"
++DESTDIR="${STAGE}" cmake --install "${BUILD_PKG}" >/dev/null
++
++LIBDIR="usr/lib/${MULTIARCH}"
++[[ -f "${STAGE}/${LIBDIR}/pkgconfig/libde265.pc" ]] || die "installation incomplète (libde265.pc absent)"
++
++# Déplace un chemin de STAGE vers l'arborescence d'un paquet.
++take() {
++  local pkg="$1" rel="$2"
++  mkdir -p "${PKGROOT}/${pkg}/$(dirname "${rel}")"
++  mv -- "${STAGE}/${rel}" "${PKGROOT}/${pkg}/${rel}"
++}
++
++PKG_LIB="libde265-0"
++PKG_DEV="libde265-dev"
++PKG_BIN="libde265-examples"
++
++shopt -s nullglob
++for f in "${STAGE}/${LIBDIR}"/libde265.so.*; do take "${PKG_LIB}" "${LIBDIR}/$(basename "${f}")"; done
++take "${PKG_DEV}" "${LIBDIR}/libde265.so"
++take "${PKG_DEV}" "${LIBDIR}/pkgconfig"
++take "${PKG_DEV}" "${LIBDIR}/cmake"
++take "${PKG_DEV}" "usr/include"
++take "${PKG_BIN}" "usr/bin/dec265"
++shopt -u nullglob
++
++# Rien ne doit rester non attribué : sinon un fichier installé serait perdu.
++leftover="$(find "${STAGE}" -type f -o -type l)"
++[[ -z "${leftover}" ]] || die "fichiers installés non attribués à un paquet :"$'\n'"${leftover}"
++
++# Suppression des symboles de débogage (taille divisée, comme dh_strip).
++"${STRIP}" --strip-unneeded --remove-section=.comment --remove-section=.note \
++  "${PKGROOT}/${PKG_LIB}/${LIBDIR}"/libde265.so.*.*.*
++"${STRIP}" --remove-section=.comment --remove-section=.note "${PKGROOT}/${PKG_BIN}/usr/bin/dec265"
++
++SONAME_FILE="$(cd "${PKGROOT}/${PKG_LIB}/${LIBDIR}" && ls libde265.so.*.*.*)"
++
++# Contrôle informatif du durcissement arm64 : la note BTI n'est conservée par
++# l'éditeur de liens que si TOUS les objets liés (y compris crti.o/crtn.o de la
++# glibc) sont marqués. C'est le cas avec la glibc native d'Ubuntu récente ;
++# pas toujours avec les glibc des chaînes croisées. La signature PAC des
++# adresses de retour reste active dans le code dans tous les cas.
++if [[ "${ARCH}" == "arm64" ]]; then
++  READELF="$([[ ${CROSS} -eq 1 ]] && echo "${GNU_TYPE}-readelf" || echo readelf)"
++  if command -v "${READELF}" >/dev/null 2>&1; then
++    if "${READELF}" -n "${PKGROOT}/${PKG_LIB}/${LIBDIR}/${SONAME_FILE}" | grep -q "BTI"; then
++      log "durcissement arm64 : note BTI/PAC présente dans ${SONAME_FILE}"
++    else
++      warn "note BTI absente de ${SONAME_FILE} (objets de démarrage de la glibc non marqués) ; PAC reste actif"
++    fi
++  fi
++fi
++
++# --------------------------------------------------------------------------
++# 4. Dépendances (dpkg-shlibdeps si possible, sinon liste minimale sûre)
++# --------------------------------------------------------------------------
++
++# Le fichier shlibs de notre bibliothèque doit exister AVANT l'analyse de
++# dec265 : avec -S, dpkg-shlibdeps résout libde265.so.0 vers NOTRE paquet
++# (et non vers le libde265-0 de la distribution éventuellement installé).
++mkdir -p "${PKGROOT}/${PKG_LIB}/DEBIAN"
++echo "libde265 0 ${PKG_LIB} (>= ${UPSTREAM_VERSION})" >"${PKGROOT}/${PKG_LIB}/DEBIAN/shlibs"
++
++compute_shlibdeps() {
++  # $@ : fichiers ELF ; affiche la valeur de shlibs:Depends, ou rien en cas d'échec.
++  local tmp="${WORK_DIR}/shlibdeps"
++  mkdir -p "${tmp}/debian"
++  printf 'Source: libde265\n\nPackage: %s\nArchitecture: any\n' "${PKG_LIB}" >"${tmp}/debian/control"
++  ( cd "${tmp}" && dpkg-shlibdeps -O -S"${PKGROOT}/${PKG_LIB}" -l"${PKGROOT}/${PKG_LIB}/${LIBDIR}" "$@" 2>/dev/null ) \
++    | sed -n 's/^shlibs:Depends=//p'
++}
++
++# Dépendances minimales sûres, utilisées si dpkg-shlibdeps échoue (cas typique :
++# compilation croisée sans bibliothèques cibles enregistrées dans dpkg).
++MIN_DEPS="libc6, libgcc-s1, libstdc++6"
++
++DEPS_LIB="$(compute_shlibdeps "${PKGROOT}/${PKG_LIB}/${LIBDIR}/${SONAME_FILE}" || true)"
++if [[ -z "${DEPS_LIB}" ]]; then
++  warn "dpkg-shlibdeps indisponible pour ${ARCH} (${PKG_LIB}) : dépendances minimales utilisées"
++  DEPS_LIB="${MIN_DEPS}"
++fi
++
++DEPS_BIN="$(compute_shlibdeps "${PKGROOT}/${PKG_BIN}/usr/bin/dec265" || true)"
++if [[ -z "${DEPS_BIN}" ]]; then
++  warn "dpkg-shlibdeps indisponible pour ${ARCH} (${PKG_BIN}) : dépendances minimales utilisées"
++  DEPS_BIN="${MIN_DEPS}"
++  [[ ${WITH_SDL} -eq 0 ]] || DEPS_BIN+=", libsdl2-2.0-0"
++fi
++# dec265 dépend de la bibliothèque de ce même build, pas d'une autre version.
++DEPS_BIN="$(printf '%s' "${DEPS_BIN}" | sed -E 's/(^|, )libde265-0( \([^)]*\))?//g; s/^, //')"
++DEPS_BIN="${PKG_LIB} (= ${DEB_VERSION})${DEPS_BIN:+, ${DEPS_BIN}}"
++
++# --------------------------------------------------------------------------
++# 5. Métadonnées Debian et construction des .deb
++# --------------------------------------------------------------------------
++
++HOMEPAGE="https://github.com/Trak-unixbased/libde265"
++
++write_copyright() {
++  local pkg="$1" license="$2"
++  local doc="${PKGROOT}/${pkg}/usr/share/doc/${pkg}"
++  mkdir -p "${doc}"
++  {
++    echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
++    echo "Upstream-Name: libde265"
++    echo "Source: ${HOMEPAGE}"
++    echo
++    echo "Files: *"
++    echo "Copyright: 2013-2026 struktur AG, Dirk Farin and the libde265 contributors"
++    echo "License: ${license}"
++    echo
++    cat "${SRC_DIR}/COPYING"
++  } >"${doc}/copyright"
++  # Journal des modifications Debian minimal (attendu dans un paquet binaire).
++  {
++    echo "libde265 (${DEB_VERSION}) unstable; urgency=medium"
++    echo
++    echo "  * Build local : NEON AArch64, compilation pour ${ARCH}."
++    echo
++    echo " -- ${MAINTAINER}  $(date -R)"
++  } | gzip -9n >"${doc}/changelog.Debian.gz"
++}
++
++write_control() {
++  local pkg="$1" section="$2" depends="$3" short="$4" long="$5" extra="${6:-}"
++  local root="${PKGROOT}/${pkg}"
++  mkdir -p "${root}/DEBIAN"
++  local size
++  size="$(du -sk --exclude=DEBIAN "${root}" | cut -f1)"
++  {
++    echo "Package: ${pkg}"
++    echo "Source: libde265"
++    echo "Version: ${DEB_VERSION}"
++    echo "Architecture: ${ARCH}"
++    echo "Maintainer: ${MAINTAINER}"
++    echo "Installed-Size: ${size}"
++    echo "Depends: ${depends}"
++    [[ -z "${extra}" ]] || printf '%s\n' "${extra}"
++    echo "Section: ${section}"
++    echo "Priority: optional"
++    echo "Homepage: ${HOMEPAGE}"
++    echo "Description: ${short}"
++    printf '%s\n' "${long}" | sed 's/^/ /'
++  } >"${root}/DEBIAN/control"
++}
++
++write_md5sums() {
++  local root="${PKGROOT}/$1"
++  ( cd "${root}" && find . -path ./DEBIAN -prune -o -type f -print0 | LC_ALL=C sort -z \
++      | xargs -0 md5sum | sed 's#  \./#  #' ) >"${root}/DEBIAN/md5sums"
++}
++
++# --- libde265-0 ---
++write_copyright "${PKG_LIB}" "LGPL-3+"
++write_control "${PKG_LIB}" "libs" "${DEPS_LIB}" \
++  "Open H.265 video codec implementation" \
++"libde265 is an open source implementation of the H.265 video codec.
++This build includes NEON (AArch64) acceleration of motion compensation.
++.
++This package contains the shared library." \
++"Multi-Arch: same"
++echo "activate-noawait ldconfig" >"${PKGROOT}/${PKG_LIB}/DEBIAN/triggers"
++write_md5sums "${PKG_LIB}"
++
++# --- libde265-dev ---
++write_copyright "${PKG_DEV}" "LGPL-3+"
++write_control "${PKG_DEV}" "libdevel" "${PKG_LIB} (= ${DEB_VERSION})" \
++  "Open H.265 video codec implementation - development files" \
++"libde265 is an open source implementation of the H.265 video codec.
++.
++This package contains the headers, pkg-config and CMake files." \
++"Multi-Arch: same"
++write_md5sums "${PKG_DEV}"
++
++# --- libde265-examples ---
++write_copyright "${PKG_BIN}" "MIT"
++write_control "${PKG_BIN}" "video" "${DEPS_BIN}" \
++  "Open H.265 video codec implementation - examples" \
++"libde265 is an open source implementation of the H.265 video codec.
++.
++This package contains dec265, a command line H.265 decoder
++(raw .h265/.hevc streams to YUV, with optional hash verification)."
++write_md5sums "${PKG_BIN}"
++
++mkdir -p "${OUT_DIR}"
++for pkg in "${PKG_LIB}" "${PKG_DEV}" "${PKG_BIN}"; do
++  # Droits normalisés (fichiers 0644, exécutables et dossiers 0755).
++  find "${PKGROOT}/${pkg}" -type d -exec chmod 0755 {} +
++  find "${PKGROOT}/${pkg}" -type f -exec chmod 0644 {} +
++  [[ "${pkg}" != "${PKG_BIN}" ]] || chmod 0755 "${PKGROOT}/${pkg}/usr/bin/dec265"
++
++  deb="${OUT_DIR}/${pkg}_${DEB_VERSION}_${ARCH}.deb"
++  dpkg-deb --root-owner-group -Zxz --build "${PKGROOT}/${pkg}" "${deb}" >/dev/null
++  log "paquet créé : ${deb}"
++done
++
++# --------------------------------------------------------------------------
++# 6. Résumé
++# --------------------------------------------------------------------------
++
++echo
++log "terminé. Installation :"
++echo "  sudo apt install ${OUT_DIR}/${PKG_LIB}_${DEB_VERSION}_${ARCH}.deb \\"
++echo "                   ${OUT_DIR}/${PKG_DEV}_${DEB_VERSION}_${ARCH}.deb \\"
++echo "                   ${OUT_DIR}/${PKG_BIN}_${DEB_VERSION}_${ARCH}.deb"
++echo
++echo "Vérification après installation :"
++echo "  dec265 -q -c ${SRC_DIR}/testdata/girlshy.h265 && echo OK"
++echo "  pkg-config --modversion libde265"
